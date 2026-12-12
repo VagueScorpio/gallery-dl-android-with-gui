@@ -22,16 +22,16 @@ class MainActivity : ComponentActivity() {
         GalleryDlViewModel.Factory(repo)
     }
 
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
-        // Foreground downloads work regardless; permission only controls notification visibility on API 33+.
+        // App works gracefully even if optional permissions are declined.
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        requestNotificationPermissionIfNeeded()
+        requestRuntimePermissionsIfNeeded()
         handleIncomingIntent(intent)
 
         setContent {
@@ -47,27 +47,61 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    /**
+     * Collects shared text/URLs across all standard and OEM Share Sheet extras
+     * (Chrome, Samsung Internet, Firefox, Reddit, X, etc.).
+     */
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!sharedText.isNullOrBlank()) {
-                viewModel.handleSharedText(sharedText)
-                // Clear extra so config change doesn't re-trigger
-                intent.removeExtra(Intent.EXTRA_TEXT)
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val chunks = mutableListOf<String>()
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.let { chunks += it }
+        intent.getStringExtra(Intent.EXTRA_SUBJECT)?.let { chunks += it }
+        intent.getStringExtra(Intent.EXTRA_HTML_TEXT)?.let { chunks += it }
+        intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.let { chunks += it }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                val item = clip.getItemAt(i)
+                item.text?.toString()?.let { chunks += it }
+                item.uri?.toString()?.let { chunks += it }
             }
+        }
+
+        val combined = chunks.filter { it.isNotBlank() }.joinToString("\n")
+        if (combined.isNotBlank()) {
+            viewModel.handleSharedText(combined)
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            intent.removeExtra(Intent.EXTRA_SUBJECT)
+            intent.removeExtra(Intent.EXTRA_HTML_TEXT)
+            intent.clipData = null
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestRuntimePermissionsIfNeeded() {
+        val toRequest = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                toRequest += Manifest.permission.POST_NOTIFICATIONS
             }
+        }
+        // Android 8.0–9.0 (API 26–28) need WRITE_EXTERNAL_STORAGE for public gallery export
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                toRequest += Manifest.permission.WRITE_EXTERNAL_STORAGE
+            }
+        }
+        if (toRequest.isNotEmpty()) {
+            permissionsLauncher.launch(toRequest.toTypedArray())
         }
     }
 }

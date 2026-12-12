@@ -199,7 +199,7 @@ fun DownloadScreen(
                 OutlinedTextField(
                     value = urlInput,
                     onValueChange = { viewModel.onUrlInputChange(it) },
-                    label = { Text("Gallery, album, artist, or post URL") },
+                    label = { Text("Gallery or post URL") },
                     placeholder = { Text("https://...") },
                     leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
                     trailingIcon = {

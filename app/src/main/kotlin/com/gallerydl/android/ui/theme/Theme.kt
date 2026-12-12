@@ -43,8 +43,8 @@ private val LightColorScheme = lightColorScheme(
 @Composable
 fun GalleryDLTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is available on Android 12+
-    dynamicColor: Boolean = false,
+    // Dynamic color adapts natively on Pixel (Material You) & Samsung One UI 5+ (Android 12+)
+    dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val colorScheme = when {

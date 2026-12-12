@@ -1,5 +1,10 @@
 package com.gallerydl.android.ui.screens
 
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -405,13 +410,50 @@ fun SettingsScreen(
 
                 HorizontalDivider()
 
+                val isBatteryUnrestricted = remember(context) {
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    pm.isIgnoringBatteryOptimizations(context.packageName)
+                }
                 Text(
-                    text = "Embedded Engine",
+                    text = "Background Downloads & Device",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (isBatteryUnrestricted) {
+                        "Battery optimization: Unrestricted (recommended for large galleries)"
+                    } else {
+                        "Battery optimization: Restricted. On Samsung One UI, Xiaomi, or OnePlus, setting GalleryDL to Unrestricted prevents long downloads from pausing when the screen locks."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            )
+                        }
+                    },
+                ) {
+                    Text("Open Battery Optimization Settings")
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Embedded Engine & Device",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
                     text = "gallery-dl ${engineInfo.galleryDlVersion} · Python ${engineInfo.pythonVersion} · ${engineInfo.extractorCount} site extractors",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

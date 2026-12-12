@@ -1,5 +1,6 @@
 package com.gallerydl.android.ui.screens
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
@@ -17,8 +18,10 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -279,7 +282,10 @@ private fun MediaLightboxDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Box(
             modifier = Modifier
@@ -371,11 +377,12 @@ private fun MediaLightboxDialog(
                 }
             }
 
-            // Top bar
+            // Top bar (cutout-safe on Pixel, Samsung & edge-to-edge devices)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.65f))
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 10.dp)
                     .align(Alignment.TopCenter),
                 verticalAlignment = Alignment.CenterVertically,
@@ -402,11 +409,12 @@ private fun MediaLightboxDialog(
                 }
             }
 
-            // Bottom action bar + metadata sheet
+            // Bottom action bar + metadata sheet (nav-bar safe across gesture & 3-button modes)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.72f))
+                    .navigationBarsPadding()
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
@@ -475,6 +483,7 @@ private fun shareMediaItem(context: Context, item: DownloadedMediaItem) {
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = item.mimeType
         putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(item.fileName, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(Intent.createChooser(intent, "Share ${item.fileName}"))
@@ -486,6 +495,7 @@ private fun openMediaExternally(context: Context, item: DownloadedMediaItem) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, item.mimeType)
+        clipData = ClipData.newRawUri(item.fileName, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     runCatching { context.startActivity(Intent.createChooser(intent, "Open with")) }

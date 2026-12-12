@@ -1,5 +1,6 @@
 package com.gallerydl.android.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.gallerydl.android.GalleryDlApplication
@@ -31,6 +34,7 @@ class DownloadQueueService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var workerJob: Job? = null
     private val currentJobId = AtomicReference<String?>(null)
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val repo get() = (application as GalleryDlApplication).container.repository
     private val notificationManager by lazy {
@@ -40,6 +44,11 @@ class DownloadQueueService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Always satisfy Android 8+/12+/Samsung One UI startForeground contract immediately
+        if (workerJob?.isActive != true && intent?.action == ACTION_START_QUEUE) {
+            ensureForeground()
+        }
+
         when (intent?.action) {
             ACTION_PAUSE -> {
                 val id = intent.getStringExtra(EXTRA_JOB_ID) ?: currentJobId.get()
@@ -69,6 +78,20 @@ class DownloadQueueService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Required on Android 15+ (API 35+, Pixel & Samsung One UI 7+) for dataSync foreground
+     * services: cleanly stop before the OS throws RemoteServiceException at the timeout boundary.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service reached OS dataSync timeout; stopping gracefully")
+        currentJobId.get()?.let { id ->
+            repo.pauseJob(id)
+        }
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     private fun ensureForeground() {
         val notification = buildProgressNotification(
             title = "GalleryDL Queue",
@@ -77,14 +100,40 @@ class DownloadQueueService : Service() {
             isPaused = false,
             progressPercent = -1,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID_PROGRESS,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID_PROGRESS, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID_PROGRESS,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID_PROGRESS, notification)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to enter foreground state", err)
+        }
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GalleryDL::DownloadQueue")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld != true) {
+                // Safe 30-minute rolling timeout per job so WakeLock can never leak indefinitely
+                wakeLock?.acquire(30L * 60L * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
         }
     }
 
@@ -94,20 +143,29 @@ class DownloadQueueService : Service() {
             var completedJobsInRun = 0
             var totalDownloadedFiles = 0
 
-            while (true) {
-                val nextJob = repo.getNextQueuedJob() ?: break
-                currentJobId.set(nextJob.id)
-                val downloaded = executeSingleJob(nextJob)
-                totalDownloadedFiles += downloaded
-                completedJobsInRun++
-                currentJobId.set(null)
-            }
+            try {
+                while (true) {
+                    val nextJob = repo.getNextQueuedJob() ?: break
+                    currentJobId.set(nextJob.id)
+                    acquireWakeLock()
+                    val downloaded = try {
+                        executeSingleJob(nextJob)
+                    } finally {
+                        releaseWakeLock()
+                    }
+                    totalDownloadedFiles += downloaded
+                    completedJobsInRun++
+                    currentJobId.set(null)
+                }
 
-            if (completedJobsInRun > 0) {
-                postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
+                if (completedJobsInRun > 0) {
+                    postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
+                }
+            } finally {
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
     }
 
@@ -316,6 +374,7 @@ class DownloadQueueService : Service() {
             .setContentIntent(openPending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
 
         if (progressPercent in 0..100) {
@@ -372,11 +431,13 @@ class DownloadQueueService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "DownloadQueueService"
         const val ACTION_START_QUEUE = "com.gallerydl.android.action.START_QUEUE"
         const val ACTION_PAUSE = "com.gallerydl.android.action.PAUSE"
         const val ACTION_RESUME = "com.gallerydl.android.action.RESUME"
@@ -390,7 +451,17 @@ class DownloadQueueService : Service() {
             val intent = Intent(context, DownloadQueueService::class.java).apply {
                 action = ACTION_START_QUEUE
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(TAG, "ForegroundServiceStartNotAllowedException on OEM background transition", e)
+                } else {
+                    Log.e(TAG, "Could not start DownloadQueueService", e)
+                }
+            }
         }
     }
 }
