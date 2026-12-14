@@ -28,6 +28,7 @@ class SettingsStore(context: Context) {
             ?: AppSettings.DEFAULT_CONFIG_JSON,
     )
 
+    @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
         val updated = transform(_settings.value)
         prefs.edit()
@@ -43,7 +44,16 @@ class SettingsStore(context: Context) {
     }
 
     fun clearArchive(): Boolean {
-        return if (archiveFile.exists()) archiveFile.delete() else true
+        val sidecars = listOf("", "-journal", "-wal", "-shm").map { suffix ->
+            File(archiveFile.parentFile, archiveFile.name + suffix)
+        }
+        var ok = true
+        sidecars.forEach { f ->
+            if (f.exists() && !f.delete()) {
+                ok = false
+            }
+        }
+        return ok
     }
 
     fun archiveSizeBytes(): Long = if (archiveFile.exists()) archiveFile.length() else 0L

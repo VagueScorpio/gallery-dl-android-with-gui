@@ -9,6 +9,10 @@ import com.gallerydl.android.model.DownloadJobItem
 import com.gallerydl.android.model.DownloadedMediaItem
 import com.gallerydl.android.model.JobStatus
 import com.gallerydl.android.model.SiteCredential
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonPrimitive
 
 class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
@@ -92,7 +96,10 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
             put("failed_count", job.failedCount)
             put("current_file", job.currentFile)
             put("error_message", job.errorMessage)
-            put("logs", job.logs.takeLast(MAX_PERSISTED_LOGS).joinToString("\n"))
+            val encodedLogs = JsonArray(
+                job.logs.takeLast(MAX_PERSISTED_LOGS).map { JsonPrimitive(it) }
+            ).toString()
+            put("logs", encodedLogs)
             put("created_at", job.createdAt)
             put("updated_at", job.updatedAt)
         }
@@ -108,7 +115,7 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
         ).use { c ->
             while (c.moveToNext()) {
                 val logsRaw = c.getString(c.getColumnIndexOrThrow("logs"))
-                val logs = if (logsRaw.isBlank()) emptyList() else logsRaw.split("\n")
+                val logs = decodeLogs(logsRaw)
                 result += DownloadJobItem(
                     id = c.getString(c.getColumnIndexOrThrow("id")),
                     url = c.getString(c.getColumnIndexOrThrow("url")),
@@ -163,19 +170,38 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
 
     @Synchronized
     fun insertMedia(item: DownloadedMediaItem) {
-        val values = ContentValues().apply {
-            put("id", item.id)
-            put("job_id", item.jobId)
-            put("file_path", item.filePath)
-            put("public_uri", item.publicUri)
-            put("file_name", item.fileName)
-            put("category", item.category)
-            put("mime_type", item.mimeType)
-            put("file_size", item.fileSize)
-            put("source_url", item.sourceUrl)
-            put("created_at", item.createdAt)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            // Prevent duplicate rows for the same file_path when a job is retried or re-downloaded
+            db.delete("downloaded_media", "file_path = ?", arrayOf(item.filePath))
+            val values = ContentValues().apply {
+                put("id", item.id)
+                put("job_id", item.jobId)
+                put("file_path", item.filePath)
+                put("public_uri", item.publicUri)
+                put("file_name", item.fileName)
+                put("category", item.category)
+                put("mime_type", item.mimeType)
+                put("file_size", item.fileSize)
+                put("source_url", item.sourceUrl)
+                put("created_at", item.createdAt)
+            }
+            db.insertWithOnConflict("downloaded_media", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        writableDatabase.insertWithOnConflict("downloaded_media", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun hasMediaForJob(jobId: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM downloaded_media WHERE job_id = ? LIMIT 1",
+            arrayOf(jobId),
+        ).use { c ->
+            return c.moveToFirst()
+        }
     }
 
     @Synchronized
@@ -215,7 +241,7 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
         val values = ContentValues().apply {
             put("site", credential.site.trim().lowercase())
             put("username", credential.username.trim())
-            put("password", credential.password)
+            put("password", CredentialCrypto.encrypt(credential.password))
         }
         writableDatabase.insertWithOnConflict("site_credentials", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -231,7 +257,7 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
                 result += SiteCredential(
                     site = c.getString(c.getColumnIndexOrThrow("site")),
                     username = c.getString(c.getColumnIndexOrThrow("username")),
-                    password = c.getString(c.getColumnIndexOrThrow("password")),
+                    password = CredentialCrypto.decrypt(c.getString(c.getColumnIndexOrThrow("password"))),
                 )
             }
         }
@@ -312,6 +338,19 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
     @Synchronized
     fun deleteCookieProfile(profileId: String) {
         writableDatabase.delete("cookie_profiles", "id = ?", arrayOf(profileId))
+    }
+
+    private fun decodeLogs(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        if (raw.startsWith("[")) {
+            runCatching {
+                val arr = Json.parseToJsonElement(raw) as? JsonArray
+                if (arr != null) {
+                    return arr.map { it.jsonPrimitive.content }
+                }
+            }
+        }
+        return raw.split("\n")
     }
 
     companion object {

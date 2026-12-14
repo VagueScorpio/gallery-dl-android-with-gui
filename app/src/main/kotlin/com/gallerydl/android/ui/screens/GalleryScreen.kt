@@ -3,10 +3,14 @@ package com.gallerydl.android.ui.screens
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -87,6 +92,12 @@ fun GalleryScreen(
 
     val categories = remember(media) {
         listOf("All") + media.map { it.category.ifBlank { "general" } }.distinct().sorted()
+    }
+
+    LaunchedEffect(categories) {
+        if (selectedCategory !in categories) {
+            selectedCategory = "All"
+        }
     }
 
     val filtered = remember(media, selectedCategory, searchQuery) {
@@ -197,6 +208,7 @@ fun GalleryScreen(
                     viewerStartIndex = null
                 }
             },
+            onError = { msg -> viewModel.showMessage(msg) },
         )
     }
 }
@@ -206,9 +218,9 @@ private fun MediaThumbnailTile(
     item: DownloadedMediaItem,
     onClick: () -> Unit,
 ) {
-    val file = remember(item.filePath) { File(item.filePath) }
-    val imageModel: Any = remember(item.filePath, item.publicUri) {
-        if (file.exists()) file else item.publicUri
+    // Avoid synchronous File.exists() on the composition/main thread; Coil decodes asynchronously on IO.
+    val imageModel: Any = remember(item.id, item.filePath, item.publicUri) {
+        if (item.publicUri.isNotBlank()) Uri.parse(item.publicUri) else File(item.filePath)
     }
 
     Box(
@@ -274,6 +286,7 @@ private fun MediaLightboxDialog(
     initialIndex: Int,
     onDismiss: () -> Unit,
     onDelete: (DownloadedMediaItem) -> Unit,
+    onError: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
@@ -296,17 +309,18 @@ private fun MediaLightboxDialog(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
-                val item = items[page]
-                val file = remember(item.filePath) { File(item.filePath) }
-                val model: Any = if (file.exists()) file else item.publicUri
+                val item = items.getOrNull(page) ?: return@HorizontalPager
+                val model: Any = remember(item.id, item.filePath, item.publicUri) {
+                    if (item.publicUri.isNotBlank()) Uri.parse(item.publicUri) else File(item.filePath)
+                }
 
-                var scale by remember(page) { mutableFloatStateOf(1f) }
-                var offset by remember(page) { mutableStateOf(Offset.Zero) }
+                var scale by remember(item.id) { mutableFloatStateOf(1f) }
+                var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(page) {
+                        .pointerInput(item.id) {
                             detectTapGestures(
                                 onDoubleTap = {
                                     if (scale > 1f) {
@@ -318,15 +332,30 @@ private fun MediaLightboxDialog(
                                 }
                             )
                         }
-                        .pointerInput(page) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val newScale = (scale * zoom).coerceIn(1f, 5f)
-                                scale = newScale
-                                if (newScale > 1f) {
-                                    offset += pan
-                                } else {
-                                    offset = Offset.Zero
-                                }
+                        .pointerInput(item.id) {
+                            // Only consume single-finger drags when zoomed in so HorizontalPager
+                            // smoothly handles swipe navigation at 1x scale.
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+
+                                    if (pressedCount >= 2 || scale > 1f) {
+                                        val newScale = (scale * zoomChange).coerceIn(1f, 5f)
+                                        scale = newScale
+                                        if (newScale > 1f) {
+                                            offset += panChange
+                                        } else {
+                                            offset = Offset.Zero
+                                        }
+                                        if (pressedCount >= 2 || zoomChange != 1f || scale > 1f) {
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -456,10 +485,10 @@ private fun MediaLightboxDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        IconButton(onClick = { shareMediaItem(context, currentItem) }) {
+                        IconButton(onClick = { shareMediaItem(context, currentItem, onError) }) {
                             Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White)
                         }
-                        IconButton(onClick = { openMediaExternally(context, currentItem) }) {
+                        IconButton(onClick = { openMediaExternally(context, currentItem, onError) }) {
                             Icon(
                                 Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = "Open external",
@@ -476,27 +505,49 @@ private fun MediaLightboxDialog(
     }
 }
 
-private fun shareMediaItem(context: Context, item: DownloadedMediaItem) {
+private fun resolveShareableUri(context: Context, item: DownloadedMediaItem): Uri? {
     val file = File(item.filePath)
-    if (!file.exists()) return
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    if (file.exists()) {
+        return runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull()
+    }
+    return item.publicUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+}
+
+private fun shareMediaItem(context: Context, item: DownloadedMediaItem, onError: (String) -> Unit) {
+    val uri = resolveShareableUri(context, item)
+    if (uri == null) {
+        onError("File is no longer available to share")
+        return
+    }
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = item.mimeType
         putExtra(Intent.EXTRA_STREAM, uri)
         clipData = ClipData.newRawUri(item.fileName, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(intent, "Share ${item.fileName}"))
+    runCatching {
+        context.startActivity(Intent.createChooser(intent, "Share ${item.fileName}"))
+    }.onFailure {
+        onError("Unable to share ${item.fileName}: ${it.message ?: "no compatible app"}")
+    }
 }
 
-private fun openMediaExternally(context: Context, item: DownloadedMediaItem) {
-    val file = File(item.filePath)
-    if (!file.exists()) return
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+private fun openMediaExternally(context: Context, item: DownloadedMediaItem, onError: (String) -> Unit) {
+    val uri = resolveShareableUri(context, item)
+    if (uri == null) {
+        onError("File is no longer available to open")
+        return
+    }
     val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, item.mimeType)
         clipData = ClipData.newRawUri(item.fileName, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    runCatching { context.startActivity(Intent.createChooser(intent, "Open with")) }
+    runCatching {
+        context.startActivity(Intent.createChooser(intent, "Open with"))
+    }.onFailure {
+        onError("No app available to open ${item.fileName}")
+    }
 }

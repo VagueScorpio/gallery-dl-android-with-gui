@@ -3,7 +3,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
-    alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.chaquopy)
 }
 
@@ -18,16 +17,31 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    signingConfigs {
+        val storePath = System.getenv("RELEASE_STORE_FILE")
+            ?: providers.gradleProperty("RELEASE_STORE_FILE").orNull
+        if (!storePath.isNullOrBlank() && file(storePath).isFile) {
+            create("release") {
+                storeFile = file(storePath)
+                storePassword = System.getenv("RELEASE_STORE_PASSWORD")
+                    ?: providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                    ?: providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+                    ?: providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -43,7 +57,7 @@ android {
     buildFeatures {
         compose = true
         aidl = false
-        buildConfig = true
+        buildConfig = false
         shaders = false
     }
 
@@ -70,9 +84,11 @@ java {
 chaquopy {
     defaultConfig {
         version = "3.12"
-        buildPython("/usr/bin/python3.12")
+        val customBuildPython = System.getenv("CHAQUOPY_BUILD_PYTHON")
+            ?: providers.gradleProperty("chaquopy.buildPython").orNull
+        buildPython(customBuildPython ?: "python3.12")
         pip {
-            install("requests")
+            install("requests==2.34.2")
         }
     }
 }
@@ -80,7 +96,6 @@ chaquopy {
 dependencies {
     val composeBom = platform(libs.androidx.compose.bom)
     implementation(composeBom)
-    androidTestImplementation(composeBom)
 
     // Core Android
     implementation(libs.androidx.core.ktx)
@@ -102,16 +117,8 @@ dependencies {
 
     // Tooling
     debugImplementation(libs.androidx.compose.ui.tooling)
-    debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     // Unit tests
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
-
-    // Instrumented tests
-    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
-    androidTestImplementation(libs.androidx.test.core)
-    androidTestImplementation(libs.androidx.test.ext.junit)
-    androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.androidx.test.espresso.core)
 }

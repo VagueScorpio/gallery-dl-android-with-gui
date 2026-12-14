@@ -1,7 +1,5 @@
 package com.gallerydl.android.model
 
-import kotlinx.serialization.Serializable
-
 enum class JobStatus {
     QUEUED,
     RUNNING,
@@ -53,7 +51,6 @@ data class DownloadedMediaItem(
     val isVideo: Boolean get() = mimeType.startsWith("video/")
 }
 
-@Serializable
 data class SiteCredential(
     val site: String,
     val username: String,
@@ -98,7 +95,6 @@ data class JobExecutionResult(
     val downloaded: Int = 0,
     val skipped: Int = 0,
     val failed: Int = 0,
-    val files: List<String> = emptyList(),
 )
 
 data class AppSettings(

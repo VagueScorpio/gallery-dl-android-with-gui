@@ -8,13 +8,14 @@ import org.junit.Test
 class FormattersTest {
 
     @Test
-    fun extractUrlsFromText_handlesCommentsDuplicatesAndProse() {
+    fun extractUrlsFromText_handlesCommentsDuplicatesParenthesesAndBullets() {
         val raw = """
             # gallery-dl input file
             --verbose
-            https://www.reddit.com/r/pics/comments/abc123/test/
-            Check this gallery: https://imgur.com/a/xyz99, and https://imgur.com/a/xyz99.
-            https://www.pixiv.net/en/artworks/12345678
+            - https://www.reddit.com/r/pics/comments/abc123/test/
+            Check this gallery: (https://imgur.com/a/xyz99), and https://imgur.com/a/xyz99.
+            https://en.wikipedia.org/wiki/Cat_(disambiguation)
+            https://commons.wikimedia.org/wiki/File:Foo_(2024).jpg
         """.trimIndent()
 
         val result = Formatters.extractUrlsFromText(raw)
@@ -22,7 +23,8 @@ class FormattersTest {
             listOf(
                 "https://www.reddit.com/r/pics/comments/abc123/test/",
                 "https://imgur.com/a/xyz99",
-                "https://www.pixiv.net/en/artworks/12345678",
+                "https://en.wikipedia.org/wiki/Cat_(disambiguation)",
+                "https://commons.wikimedia.org/wiki/File:Foo_(2024).jpg",
             ),
             result,
         )
@@ -52,8 +54,11 @@ class FormattersTest {
     }
 
     @Test
-    fun sanitizePathSegment_stripsUnsafeChars() {
+    fun sanitizePathSegment_stripsUnsafeCharsAndTraversal() {
         assertEquals("pixiv_user", MediaStoreExporter.sanitizePathSegment("pixiv/user"))
         assertEquals("general", MediaStoreExporter.sanitizePathSegment(""))
+        assertEquals("general", MediaStoreExporter.sanitizePathSegment(".."))
+        assertEquals("general", MediaStoreExporter.sanitizePathSegment("."))
+        assertEquals("etc_passwd", MediaStoreExporter.sanitizePathSegment("../etc/passwd"))
     }
 }

@@ -15,13 +15,13 @@ import com.gallerydl.android.model.ProbeResult
 import com.gallerydl.android.util.Formatters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -61,13 +61,25 @@ class GalleryDlViewModel(
     private val _pendingSharedUrls = MutableStateFlow<List<String>>(emptyList())
     val pendingSharedUrls: StateFlow<List<String>> = _pendingSharedUrls.asStateFlow()
 
+    private val _isEnqueuing = MutableStateFlow(false)
+    val isEnqueuing: StateFlow<Boolean> = _isEnqueuing.asStateFlow()
+
+    private val _archiveSizeBytes = MutableStateFlow(0L)
+    val archiveSizeBytes: StateFlow<Long> = _archiveSizeBytes.asStateFlow()
+
     private val _configValidation = MutableStateFlow<ConfigValidationResult?>(null)
     val configValidation: StateFlow<ConfigValidationResult?> = _configValidation.asStateFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val messages: SharedFlow<String> = _messages.asSharedFlow()
+    // Buffered Channel ensures messages emitted on cold-start Share Sheet intents are delivered once UI mounts
+    private val _messages = Channel<String>(capacity = Channel.BUFFERED)
+    val messages: Flow<String> = _messages.receiveAsFlow()
 
     private var probeJob: Job? = null
+    private var configJob: Job? = null
+
+    init {
+        refreshArchiveSize()
+    }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
@@ -95,6 +107,7 @@ class GalleryDlViewModel(
     }
 
     fun enqueueSingleUrl() {
+        if (_isEnqueuing.value) return
         val raw = _urlInput.value.trim()
         val urls = Formatters.extractUrlsFromText(raw)
         if (urls.isEmpty()) {
@@ -102,25 +115,36 @@ class GalleryDlViewModel(
             return
         }
         viewModelScope.launch {
-            val count = repository.enqueueUrls(urls)
-            _urlInput.value = ""
-            _probeResult.value = null
-            emitMessage("Queued $count download job${if (count == 1) "" else "s"}")
-            _selectedTab.value = AppTab.QUEUE
+            _isEnqueuing.value = true
+            try {
+                val count = repository.enqueueUrls(urls)
+                _urlInput.value = ""
+                _probeResult.value = null
+                emitMessage("Queued $count download job${if (count == 1) "" else "s"}")
+                _selectedTab.value = AppTab.QUEUE
+            } finally {
+                _isEnqueuing.value = false
+            }
         }
     }
 
     fun enqueueBatchInput() {
+        if (_isEnqueuing.value) return
         val urls = Formatters.extractUrlsFromText(_batchInput.value)
         if (urls.isEmpty()) {
             emitMessage("No valid URLs found in batch input")
             return
         }
         viewModelScope.launch {
-            val count = repository.enqueueUrls(urls)
-            _batchInput.value = ""
-            emitMessage("Queued $count batch URL${if (count == 1) "" else "s"}")
-            _selectedTab.value = AppTab.QUEUE
+            _isEnqueuing.value = true
+            try {
+                val count = repository.enqueueUrls(urls)
+                _batchInput.value = ""
+                emitMessage("Queued $count batch URL${if (count == 1) "" else "s"}")
+                _selectedTab.value = AppTab.QUEUE
+            } finally {
+                _isEnqueuing.value = false
+            }
         }
     }
 
@@ -169,15 +193,22 @@ class GalleryDlViewModel(
     }
 
     fun enqueuePendingSharedUrls() {
+        if (_isEnqueuing.value) return
         val urls = _pendingSharedUrls.value
         _pendingSharedUrls.value = emptyList()
         if (urls.isEmpty()) return
         viewModelScope.launch {
-            val count = repository.enqueueUrls(urls)
-            _urlInput.value = ""
-            _probeResult.value = null
-            emitMessage("Queued $count shared URL${if (count == 1) "" else "s"}")
-            _selectedTab.value = AppTab.QUEUE
+            _isEnqueuing.value = true
+            try {
+                val count = repository.enqueueUrls(urls)
+                _urlInput.value = ""
+                _batchInput.value = ""
+                _probeResult.value = null
+                emitMessage("Queued $count shared URL${if (count == 1) "" else "s"}")
+                _selectedTab.value = AppTab.QUEUE
+            } finally {
+                _isEnqueuing.value = false
+            }
         }
     }
 
@@ -224,12 +255,18 @@ class GalleryDlViewModel(
 
     fun importCookieFile(context: Context, uri: Uri) {
         viewModelScope.launch {
-            val displayName = resolveDisplayName(context, uri) ?: "cookies.txt"
-            val profile = repository.importCookieFromUri(uri, displayName)
+            val result = runCatching {
+                val displayName = withContext(Dispatchers.IO) {
+                    resolveDisplayName(context, uri)
+                } ?: "cookies.txt"
+                repository.importCookieFromUri(uri, displayName)
+            }
+            val profile = result.getOrNull()
             if (profile != null) {
                 emitMessage("Imported ${profile.name} (${profile.cookieCount} cookies, ${profile.domainCount} domains)")
             } else {
-                emitMessage("Failed to import cookies file")
+                val err = result.exceptionOrNull()?.message
+                emitMessage(if (err.isNullOrBlank()) "Failed to import cookies file" else "Failed to import cookies: $err")
             }
         }
     }
@@ -240,8 +277,13 @@ class GalleryDlViewModel(
             return
         }
         viewModelScope.launch {
-            val profile = repository.importCookieText(name, rawText, activate = true)
-            emitMessage("Saved ${profile.name} (${profile.cookieCount} cookies)")
+            runCatching {
+                repository.importCookieText(name, rawText, activate = true)
+            }.onSuccess { profile ->
+                emitMessage("Saved ${profile.name} (${profile.cookieCount} cookies)")
+            }.onFailure { err ->
+                emitMessage("Failed to save cookies: ${err.message ?: "storage error"}")
+            }
         }
     }
 
@@ -257,7 +299,8 @@ class GalleryDlViewModel(
     fun updateSettings(transform: (AppSettings) -> AppSettings) = repository.updateSettings(transform)
 
     fun validateAndFormatConfig(rawJson: String, onFormatted: (String) -> Unit) {
-        viewModelScope.launch {
+        configJob?.cancel()
+        configJob = viewModelScope.launch {
             val res = repository.validateConfig(rawJson)
             _configValidation.value = res
             if (res.valid) {
@@ -270,7 +313,8 @@ class GalleryDlViewModel(
     }
 
     fun saveRawConfig(rawJson: String) {
-        viewModelScope.launch {
+        configJob?.cancel()
+        configJob = viewModelScope.launch {
             val res = repository.validateConfig(rawJson)
             _configValidation.value = res
             if (!res.valid) {
@@ -292,11 +336,24 @@ class GalleryDlViewModel(
     }
 
     fun clearDuplicateArchive() {
-        val ok = repository.clearDuplicateArchive()
-        emitMessage(if (ok) "Cleared duplicate download archive" else "Could not clear archive")
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { repository.clearDuplicateArchive() }
+            refreshArchiveSize()
+            emitMessage(if (ok) "Cleared duplicate download archive" else "Could not clear archive")
+        }
     }
 
-    fun archiveSizeBytes(): Long = repository.settingsStore.archiveSizeBytes()
+    fun refreshArchiveSize() {
+        viewModelScope.launch {
+            _archiveSizeBytes.value = withContext(Dispatchers.IO) {
+                repository.settingsStore.archiveSizeBytes()
+            }
+        }
+    }
+
+    fun showMessage(message: String) {
+        emitMessage(message)
+    }
 
     private fun resolveDisplayName(context: Context, uri: Uri): String? {
         return runCatching {
@@ -307,7 +364,7 @@ class GalleryDlViewModel(
     }
 
     private fun emitMessage(message: String) {
-        _messages.tryEmit(message)
+        _messages.trySend(message)
     }
 
     class Factory(private val repository: GalleryRepository) : ViewModelProvider.Factory {

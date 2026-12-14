@@ -48,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -61,6 +62,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gallerydl.android.ui.GalleryDlViewModel
 import com.gallerydl.android.util.Formatters
 
@@ -71,23 +75,59 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by viewModel.settings.collectAsState()
     val credentials by viewModel.credentials.collectAsState()
     val cookieProfiles by viewModel.cookieProfiles.collectAsState()
     val configValidation by viewModel.configValidation.collectAsState()
     val engineInfo by viewModel.engineInfo.collectAsState()
+    val archiveSize by viewModel.archiveSizeBytes.collectAsState()
 
     var rawConfigDraft by remember { mutableStateOf(settings.rawConfigJson) }
     var rateLimitDraft by remember { mutableStateOf(settings.rateLimit) }
+    var retriesDraft by remember { mutableStateOf(settings.retries.toString()) }
     var userAgentDraft by remember { mutableStateOf(settings.userAgent) }
     var showAddCredentialDialog by remember { mutableStateOf(false) }
     var showPasteCookiesDialog by remember { mutableStateOf(false) }
-    var archiveSize by remember { mutableStateOf(viewModel.archiveSizeBytes()) }
+    var isBatteryUnrestricted by remember {
+        mutableStateOf(
+            (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .isIgnoringBatteryOptimizations(context.packageName)
+        )
+    }
 
     LaunchedEffect(settings.rawConfigJson) {
         if (rawConfigDraft != settings.rawConfigJson) {
             rawConfigDraft = settings.rawConfigJson
         }
+    }
+    LaunchedEffect(settings.rateLimit) {
+        if (rateLimitDraft != settings.rateLimit) {
+            rateLimitDraft = settings.rateLimit
+        }
+    }
+    LaunchedEffect(settings.retries) {
+        val asText = settings.retries.toString()
+        if (retriesDraft != asText) {
+            retriesDraft = asText
+        }
+    }
+    LaunchedEffect(settings.userAgent) {
+        if (userAgentDraft != settings.userAgent) {
+            userAgentDraft = settings.userAgent
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                isBatteryUnrestricted = pm.isIgnoringBatteryOptimizations(context.packageName)
+                viewModel.refreshArchiveSize()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val cookieFilePicker = rememberLauncherForActivityResult(
@@ -242,8 +282,9 @@ fun SettingsScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
+                                val passwordMask = if (cred.password.isEmpty()) "(no password)" else "••••••••"
                                 Text(
-                                    text = "${cred.username} · ${"•".repeat(cred.password.length.coerceIn(4, 12))}",
+                                    text = "${cred.username.ifBlank { "(no username)" }} · $passwordMask",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -287,22 +328,22 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (configValidation != null) {
-                    val v = configValidation!!
+                val validation = configValidation
+                if (validation != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = if (v.valid) Icons.Default.CheckCircle else Icons.Default.Error,
+                            imageVector = if (validation.valid) Icons.Default.CheckCircle else Icons.Default.Error,
                             contentDescription = null,
-                            tint = if (v.valid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            tint = if (validation.valid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = if (v.valid) "Valid JSON configuration" else v.error,
+                            text = if (validation.valid) "Valid JSON configuration" else validation.error,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (v.valid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            color = if (validation.valid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                         )
                     }
                 }
@@ -374,10 +415,7 @@ fun SettingsScreen(
                 )
 
                 OutlinedButton(
-                    onClick = {
-                        viewModel.clearDuplicateArchive()
-                        archiveSize = viewModel.archiveSizeBytes()
-                    },
+                    onClick = { viewModel.clearDuplicateArchive() },
                 ) {
                     Text("Clear Duplicate Archive")
                 }
@@ -386,10 +424,7 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = rateLimitDraft,
-                    onValueChange = {
-                        rateLimitDraft = it
-                        viewModel.updateSettings { s -> s.copy(rateLimit = it.trim()) }
-                    },
+                    onValueChange = { rateLimitDraft = it },
                     label = { Text("Rate Limit (optional)") },
                     placeholder = { Text("e.g. 2M or 500K") },
                     singleLine = true,
@@ -397,23 +432,52 @@ fun SettingsScreen(
                 )
 
                 OutlinedTextField(
-                    value = userAgentDraft,
-                    onValueChange = {
-                        userAgentDraft = it
-                        viewModel.updateSettings { s -> s.copy(userAgent = it.trim()) }
+                    value = retriesDraft,
+                    onValueChange = { input ->
+                        if (input.isEmpty() || input.all { it.isDigit() }) {
+                            retriesDraft = input.take(2)
+                        }
                     },
+                    label = { Text("HTTP Retries (0–20)") },
+                    placeholder = { Text("4") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = userAgentDraft,
+                    onValueChange = { userAgentDraft = it },
                     label = { Text("Custom User-Agent (optional)") },
                     placeholder = { Text("Leave blank for gallery-dl default") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                val parsedRetries = retriesDraft.toIntOrNull()?.coerceIn(0, 20) ?: settings.retries
+                val networkSettingsDirty = rateLimitDraft.trim() != settings.rateLimit ||
+                    parsedRetries != settings.retries ||
+                    userAgentDraft.trim() != settings.userAgent
+                FilledTonalButton(
+                    onClick = {
+                        viewModel.updateSettings { s ->
+                            s.copy(
+                                rateLimit = rateLimitDraft.trim(),
+                                retries = parsedRetries,
+                                userAgent = userAgentDraft.trim(),
+                            )
+                        }
+                        retriesDraft = parsedRetries.toString()
+                        viewModel.showMessage("Saved network settings")
+                    },
+                    enabled = networkSettingsDirty,
+                ) {
+                    Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Network Settings")
+                }
+
                 HorizontalDivider()
 
-                val isBatteryUnrestricted = remember(context) {
-                    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-                    pm.isIgnoringBatteryOptimizations(context.packageName)
-                }
                 Text(
                     text = "Background Downloads & Device",
                     style = MaterialTheme.typography.labelLarge,

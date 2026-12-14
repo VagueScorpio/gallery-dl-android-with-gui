@@ -83,6 +83,7 @@ fun DownloadScreen(
     val batchInput by viewModel.batchInput.collectAsState()
     val probeResult by viewModel.probeResult.collectAsState()
     val isProbing by viewModel.isProbing.collectAsState()
+    val isEnqueuing by viewModel.isEnqueuing.collectAsState()
     val pendingShared by viewModel.pendingSharedUrls.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val engineInfo by viewModel.engineInfo.collectAsState()
@@ -224,6 +225,7 @@ fun DownloadScreen(
                 )
 
                 // Live extractor match status
+                val currentProbe = probeResult
                 if (isProbing) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -236,16 +238,15 @@ fun DownloadScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                } else if (probeResult != null) {
-                    val result = probeResult!!
+                } else if (currentProbe != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = if (result.supported) Icons.Default.CheckCircle else Icons.Default.Info,
+                            imageVector = if (currentProbe.supported) Icons.Default.CheckCircle else Icons.Default.Info,
                             contentDescription = null,
-                            tint = if (result.supported) {
+                            tint = if (currentProbe.supported) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.error
@@ -253,14 +254,14 @@ fun DownloadScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = if (result.supported) {
-                                "Matched extractor: ${result.category}" +
-                                    if (result.subcategory.isNotBlank()) " · ${result.subcategory}" else ""
+                            text = if (currentProbe.supported) {
+                                "Matched extractor: ${currentProbe.category}" +
+                                    if (currentProbe.subcategory.isNotBlank()) " · ${currentProbe.subcategory}" else ""
                             } else {
-                                result.error.ifBlank { "No dedicated extractor matched (will still attempt direct if queued)" }
+                                currentProbe.error.ifBlank { "No supported gallery-dl extractor matched this URL" }
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (result.supported) {
+                            color = if (currentProbe.supported) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.error
@@ -305,7 +306,7 @@ fun DownloadScreen(
 
                 Button(
                     onClick = { viewModel.enqueueSingleUrl() },
-                    enabled = urlInput.isNotBlank(),
+                    enabled = urlInput.isNotBlank() && !isEnqueuing,
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(vertical = 14.dp),
                 ) {
@@ -365,7 +366,7 @@ fun DownloadScreen(
                     }
                     FilledTonalButton(
                         onClick = { viewModel.enqueueBatchInput() },
-                        enabled = batchParsedCount > 0,
+                        enabled = batchParsedCount > 0 && !isEnqueuing,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(18.dp))

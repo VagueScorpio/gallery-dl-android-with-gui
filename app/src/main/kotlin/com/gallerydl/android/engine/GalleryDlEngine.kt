@@ -37,9 +37,14 @@ class GalleryDlEngine {
 
     private fun bridge(): PyObject = Python.getInstance().getModule("android_bridge")
 
+    private fun parseJsonObject(raw: String): JsonObject {
+        return json.parseToJsonElement(raw) as? JsonObject
+            ?: throw IllegalStateException("Expected JSON object from Python bridge")
+    }
+
     fun getEngineInfo(): EngineInfo {
         val raw = bridge().callAttr("get_engine_info").toString()
-        val obj = json.parseToJsonElement(raw) as JsonObject
+        val obj = parseJsonObject(raw)
         val extractors = obj["extractors"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
         return EngineInfo(
             galleryDlVersion = obj["gallery_dl_version"]?.jsonPrimitive?.content ?: "unknown",
@@ -62,7 +67,7 @@ class GalleryDlEngine {
             cookiesPath,
             encodeCredentials(credentials),
         ).toString()
-        val obj = json.parseToJsonElement(raw) as JsonObject
+        val obj = parseJsonObject(raw)
         return ProbeResult(
             supported = obj["supported"]?.jsonPrimitive?.booleanOrNull ?: false,
             category = obj["category"]?.jsonPrimitive?.content ?: "",
@@ -72,14 +77,9 @@ class GalleryDlEngine {
         )
     }
 
-    fun parseBatchText(rawText: String): List<String> {
-        val raw = bridge().callAttr("parse_batch_text", rawText).toString()
-        return json.parseToJsonElement(raw).jsonArray.map { it.jsonPrimitive.content }
-    }
-
     fun validateConfigJson(rawJson: String): ConfigValidationResult {
         val raw = bridge().callAttr("validate_config_json", rawJson).toString()
-        val obj = json.parseToJsonElement(raw) as JsonObject
+        val obj = parseJsonObject(raw)
         return ConfigValidationResult(
             valid = obj["valid"]?.jsonPrimitive?.booleanOrNull ?: false,
             formatted = obj["formatted"]?.jsonPrimitive?.content ?: "",
@@ -114,10 +114,9 @@ class GalleryDlEngine {
             userAgent,
             listener,
         ).toString()
-        val obj = json.parseToJsonElement(raw) as JsonObject
+        val obj = parseJsonObject(raw)
         val statusStr = obj["status"]?.jsonPrimitive?.content ?: "FAILED"
         val status = runCatching { JobStatus.valueOf(statusStr) }.getOrDefault(JobStatus.FAILED)
-        val files = obj["files"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
         return JobExecutionResult(
             status = status,
             error = obj["error"]?.jsonPrimitive?.content ?: "",
@@ -125,7 +124,6 @@ class GalleryDlEngine {
             downloaded = obj["downloaded"]?.jsonPrimitive?.intOrNull ?: 0,
             skipped = obj["skipped"]?.jsonPrimitive?.intOrNull ?: 0,
             failed = obj["failed"]?.jsonPrimitive?.intOrNull ?: 0,
-            files = files,
         )
     }
 

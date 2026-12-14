@@ -1,29 +1,53 @@
 package com.gallerydl.android.util
 
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object Formatters {
 
-    private val URL_REGEX = Regex("""https?://[^\s<>'"\])]+""", RegexOption.IGNORE_CASE)
+    private val TIMESTAMP_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.getDefault())
+
+    private val URL_REGEX = Regex("""https?://[^\s<>'"]+""", RegexOption.IGNORE_CASE)
+    private val CLI_FLAG_LINE = Regex("""^--?[a-zA-Z0-9][^\s]*(\s+.*)?$""")
 
     fun extractUrlsFromText(rawText: String): List<String> {
         val urls = LinkedHashSet<String>()
         rawText.lineSequence().forEach { rawLine ->
             val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#") || line.startsWith("-")) return@forEach
+            if (line.isEmpty() || line.startsWith("#")) return@forEach
             val matches = URL_REGEX.findAll(line).toList()
             if (matches.isNotEmpty()) {
                 matches.forEach { m ->
-                    val cleaned = m.value.trimEnd('.', ',', ';', ':')
+                    val cleaned = trimTrailingUrlPunctuation(m.value)
                     if (cleaned.isNotEmpty()) urls.add(cleaned)
                 }
-            } else if (line.contains("://")) {
+            } else if (!CLI_FLAG_LINE.matches(line) && line.contains("://")) {
                 urls.add(line)
             }
         }
         return urls.toList()
+    }
+
+    private fun trimTrailingUrlPunctuation(raw: String): String {
+        var s = raw
+        while (s.isNotEmpty()) {
+            val last = s.last()
+            val shouldTrim = when (last) {
+                '.', ',', ';', ':' -> true
+                ')' -> s.count { it == ')' } > s.count { it == '(' }
+                ']' -> s.count { it == ']' } > s.count { it == '[' }
+                else -> false
+            }
+            if (shouldTrim) {
+                s = s.dropLast(1)
+            } else {
+                break
+            }
+        }
+        return s
     }
 
     data class CookieStats(val domainCount: Int, val cookieCount: Int)
@@ -68,7 +92,8 @@ object Formatters {
     }
 
     fun formatTimestamp(epochMs: Long): String {
-        val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
-        return fmt.format(Date(epochMs))
+        return Instant.ofEpochMilli(epochMs)
+            .atZone(ZoneId.systemDefault())
+            .format(TIMESTAMP_FORMATTER)
     }
 }

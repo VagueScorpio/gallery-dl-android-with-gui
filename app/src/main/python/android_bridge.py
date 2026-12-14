@@ -3,7 +3,6 @@
 Exposes clean, thread-safe entrypoints callable from Kotlin via Chaquopy:
 - get_engine_info() -> JSON metadata (version, python version, supported sites)
 - probe_url(url, config_json, cookies_path, credentials_json) -> JSON extractor match
-- parse_batch_text(raw_text) -> JSON list of extracted URLs
 - validate_config_json(raw_json) -> JSON validation result
 - run_download_job(...) -> executes a DownloadJob with live progress, logging, pause & cancel
 - pause_job(job_id) / resume_job(job_id) / cancel_job(job_id)
@@ -14,12 +13,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from gallery_dl import config, exception, extractor, job, output, util, version
 
@@ -57,18 +55,21 @@ class JobControl:
 
 _controls_lock = threading.Lock()
 _job_controls: Dict[str, JobControl] = {}
-_config_lock = threading.Lock()
+_job_run_lock = threading.Lock()
+_config_mutation_lock = threading.Lock()
+_logging_lock = threading.Lock()
 _logging_initialized = False
 
 
 def _ensure_logging() -> None:
     global _logging_initialized
-    if not _logging_initialized:
-        try:
-            output.initialize_logging(logging.INFO)
-        except Exception:
-            pass
-        _logging_initialized = True
+    with _logging_lock:
+        if not _logging_initialized:
+            try:
+                output.initialize_logging(logging.INFO)
+            except Exception:
+                pass
+            _logging_initialized = True
 
 
 def _register_control(job_id: str) -> JobControl:
@@ -136,7 +137,9 @@ def _apply_configuration(
         config.set(("extractor",), "base-directory", staging_dir)
 
     if archive_path:
-        os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+        archive_parent = os.path.dirname(archive_path)
+        if archive_parent:
+            os.makedirs(archive_parent, exist_ok=True)
         config.set(("extractor",), "archive", archive_path)
 
     if cookies_path and os.path.isfile(cookies_path):
@@ -145,6 +148,8 @@ def _apply_configuration(
     if retries is not None and retries >= 0:
         if config.get(("extractor",), "retries") is None:
             config.set(("extractor",), "retries", int(retries))
+        if config.get(("downloader",), "retries") is None:
+            config.set(("downloader",), "retries", int(retries))
 
     if user_agent and user_agent.strip():
         config.set(("extractor",), "user-agent", user_agent.strip())
@@ -158,7 +163,7 @@ def _apply_configuration(
                     continue
                 site_key = site.strip().lower()
                 username = (entry.get("username") or "").strip()
-                password = (entry.get("password") or "").strip()
+                password = entry.get("password") or ""
                 if username:
                     config.set(("extractor", site_key), "username", username)
                 if password:
@@ -228,12 +233,12 @@ class _AndroidOutput(output.NullOutput):
 
     def success(self, path: str) -> None:
         self._stats["downloaded"] += 1
-        self._stats["files"].append(path)
         if self._listener is not None:
             try:
+                cat = self._stats.get("current_category") or self._stats.get("category") or "general"
                 self._listener.onFileSuccess(
                     path,
-                    str(self._stats.get("category") or "general"),
+                    str(cat),
                     int(self._stats["downloaded"]),
                 )
             except Exception:
@@ -286,7 +291,6 @@ class _AndroidDownloadJob(job.DownloadJob):
                 "downloaded": 0,
                 "skipped": 0,
                 "failed": 0,
-                "files": [],
                 "category": self.extractor.category,
                 "subcategory": self.extractor.subcategory,
             }
@@ -295,19 +299,30 @@ class _AndroidDownloadJob(job.DownloadJob):
     def handle_directory(self, kwdict: Dict[str, Any]) -> None:
         self._control.check()
         if self.extractor and self.extractor.category:
-            self._stats["category"] = self.extractor.category
+            self._stats["current_category"] = self.extractor.category
+            if not self._stats.get("category"):
+                self._stats["category"] = self.extractor.category
         super().handle_directory(kwdict)
 
     def handle_url(self, url: str, kwdict: Dict[str, Any]) -> None:
         self._control.check()
         prev_status = self.status
-        super().handle_url(url, kwdict)
-        if (self.status & 4) and not (prev_status & 4):
-            self._stats["failed"] += 1
+        self.status &= ~4
+        try:
+            super().handle_url(url, kwdict)
+            if self.status & 4:
+                self._stats["failed"] += 1
+        finally:
+            self.status |= prev_status
 
     def handle_queue(self, url: str, kwdict: Dict[str, Any]) -> None:
         self._control.check()
-        super().handle_queue(url, kwdict)
+        prev_cat = self._stats.get("current_category")
+        try:
+            super().handle_queue(url, kwdict)
+        finally:
+            if prev_cat is not None:
+                self._stats["current_category"] = prev_cat
 
 
 def get_engine_info() -> str:
@@ -333,60 +348,35 @@ def probe_url(
     if not cleaned:
         return json.dumps({"supported": False, "error": "Empty URL"})
 
-    acquired = _config_lock.acquire(blocking=False)
-    try:
-        if acquired:
-            _apply_configuration(
-                config_json=config_json,
-                cookies_path=cookies_path,
-                credentials_json=credentials_json,
-            )
-        extr = extractor.find(cleaned)
-        if extr is None:
+    # Never read gallery_dl.config._config while another thread is mutating it,
+    # and never mutate global config while a download job owns _job_run_lock.
+    with _config_mutation_lock:
+        try:
+            if not _job_run_lock.locked():
+                _apply_configuration(
+                    config_json=config_json,
+                    cookies_path=cookies_path,
+                    credentials_json=credentials_json,
+                )
+            extr = extractor.find(cleaned)
+            if extr is None:
+                return json.dumps({
+                    "supported": False,
+                    "category": "",
+                    "subcategory": "",
+                    "extractor": "",
+                })
+            return json.dumps({
+                "supported": True,
+                "category": str(extr.category or ""),
+                "subcategory": str(extr.subcategory or ""),
+                "extractor": extr.__class__.__name__,
+            })
+        except Exception as exc:
             return json.dumps({
                 "supported": False,
-                "category": "",
-                "subcategory": "",
-                "extractor": "",
+                "error": f"{exc.__class__.__name__}: {exc}",
             })
-        return json.dumps({
-            "supported": True,
-            "category": str(extr.category or ""),
-            "subcategory": str(extr.subcategory or ""),
-            "extractor": extr.__class__.__name__,
-        })
-    except Exception as exc:
-        return json.dumps({
-            "supported": False,
-            "error": f"{exc.__class__.__name__}: {exc}",
-        })
-    finally:
-        if acquired:
-            _config_lock.release()
-
-
-_URL_PATTERN = re.compile(r"https?://[^\s<>'\"\]\)]+", re.IGNORECASE)
-
-
-def parse_batch_text(raw_text: str) -> str:
-    """Parse single or batch URLs from pasted text or a gallery-dl input file."""
-    urls: List[str] = []
-    seen = set()
-    for raw_line in (raw_text or "").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        matches = _URL_PATTERN.findall(line)
-        if matches:
-            for m in matches:
-                cleaned = m.rstrip(".,;:")
-                if cleaned and cleaned not in seen:
-                    seen.add(cleaned)
-                    urls.append(cleaned)
-        elif "://" in line and line not in seen:
-            seen.add(line)
-            urls.append(line)
-    return json.dumps(urls)
 
 
 def validate_config_json(raw_json: str) -> str:
@@ -428,36 +418,38 @@ def run_download_job(
         "downloaded": 0,
         "skipped": 0,
         "failed": 0,
-        "files": [],
         "category": "",
         "subcategory": "",
     }
 
+    def _result_payload(status_name: str, error_text: str = "") -> str:
+        return json.dumps({
+            "status": status_name,
+            "error": error_text,
+            "category": stats["category"],
+            "downloaded": stats["downloaded"],
+            "skipped": stats["skipped"],
+            "failed": stats["failed"],
+        })
+
     try:
-        with _config_lock:
-            _apply_configuration(
-                staging_dir=staging_dir,
-                archive_path=archive_path,
-                config_json=config_json,
-                cookies_path=cookies_path,
-                credentials_json=credentials_json,
-                rate_limit=rate_limit,
-                retries=retries,
-                user_agent=user_agent,
-            )
+        with _job_run_lock:
+            with _config_mutation_lock:
+                _apply_configuration(
+                    staging_dir=staging_dir,
+                    archive_path=archive_path,
+                    config_json=config_json,
+                    cookies_path=cookies_path,
+                    credentials_json=credentials_json,
+                    rate_limit=rate_limit,
+                    retries=retries,
+                    user_agent=user_agent,
+                )
 
             control.check()
             extr = extractor.find(url.strip())
             if extr is None:
-                return json.dumps({
-                    "status": "FAILED",
-                    "error": f"No gallery-dl extractor found for URL: {url}",
-                    "category": "",
-                    "downloaded": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                    "files": [],
-                })
+                return _result_payload("FAILED", f"No gallery-dl extractor found for URL: {url}")
 
             stats["category"] = str(extr.category or "general")
             stats["subcategory"] = str(extr.subcategory or "")
@@ -476,47 +468,16 @@ def run_download_job(
             exit_code = dl_job.run()
 
         if control.cancel_event.is_set():
-            return json.dumps({
-                "status": "CANCELLED",
-                "error": "",
-                "category": stats["category"],
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "files": stats["files"],
-            })
+            return _result_payload("CANCELLED")
 
         if exit_code != 0 and stats["downloaded"] == 0 and stats["skipped"] == 0:
-            return json.dumps({
-                "status": "FAILED",
-                "error": f"gallery-dl exited with status code {exit_code}",
-                "category": stats["category"],
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "files": stats["files"],
-            })
+            return _result_payload("FAILED", f"gallery-dl exited with status code {exit_code}")
 
-        return json.dumps({
-            "status": "COMPLETED",
-            "error": "" if exit_code == 0 else f"Completed with warnings (exit code {exit_code})",
-            "category": stats["category"],
-            "downloaded": stats["downloaded"],
-            "skipped": stats["skipped"],
-            "failed": stats["failed"],
-            "files": stats["files"],
-        })
+        warning = "" if exit_code == 0 else f"Completed with warnings (exit code {exit_code})"
+        return _result_payload("COMPLETED", warning)
 
     except JobCancelledError:
-        return json.dumps({
-            "status": "CANCELLED",
-            "error": "",
-            "category": stats["category"],
-            "downloaded": stats["downloaded"],
-            "skipped": stats["skipped"],
-            "failed": stats["failed"],
-            "files": stats["files"],
-        })
+        return _result_payload("CANCELLED")
     except Exception as exc:
         err_msg = f"{exc.__class__.__name__}: {exc}"
         if listener is not None:
@@ -524,15 +485,7 @@ def run_download_job(
                 listener.onLog("ERROR", f"{err_msg}\n{traceback.format_exc()}")
             except Exception:
                 pass
-        return json.dumps({
-            "status": "FAILED",
-            "error": err_msg,
-            "category": stats["category"],
-            "downloaded": stats["downloaded"],
-            "skipped": stats["skipped"],
-            "failed": stats["failed"],
-            "files": stats["files"],
-        })
+        return _result_payload("FAILED", err_msg)
     finally:
         root_logger.removeHandler(log_handler)
         _unregister_control(job_id)

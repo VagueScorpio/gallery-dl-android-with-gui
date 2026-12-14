@@ -7,10 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 
 class MediaStoreExporter(private val context: Context) {
 
@@ -36,6 +38,8 @@ class MediaStoreExporter(private val context: Context) {
             } else {
                 exportLegacy(sourceFile, safeCategory, mimeType)
             }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to export ${sourceFile.name} to public storage", err)
         }.getOrDefault("")
     }
 
@@ -61,9 +65,11 @@ class MediaStoreExporter(private val context: Context) {
         val uri: Uri = resolver.insert(collection, values) ?: return ""
 
         try {
-            resolver.openOutputStream(uri)?.use { out ->
+            val out = resolver.openOutputStream(uri)
+                ?: throw IOException("ContentResolver returned null OutputStream for $uri")
+            out.use { stream ->
                 FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out)
+                    input.copyTo(stream)
                 }
             }
             val doneValues = ContentValues().apply {
@@ -112,6 +118,7 @@ class MediaStoreExporter(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "MediaStoreExporter"
         private val KNOWN_MIME_TYPES = mapOf(
             "jpg" to "image/jpeg",
             "jpeg" to "image/jpeg",
@@ -136,7 +143,12 @@ class MediaStoreExporter(private val context: Context) {
         )
 
         fun sanitizePathSegment(raw: String): String {
-            return raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "general" }
+            return raw
+                .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                .replace(Regex("_+"), "_")
+                .trim('_')
+                .take(64)
+                .ifBlank { "general" }
         }
     }
 }

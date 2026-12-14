@@ -15,12 +15,14 @@ import com.gallerydl.android.model.SiteCredential
 import com.gallerydl.android.service.DownloadQueueService
 import com.gallerydl.android.storage.MediaStoreExporter
 import com.gallerydl.android.util.Formatters
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -52,10 +54,19 @@ class GalleryRepository(
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
 
+    private val initialized = CompletableDeferred<Unit>()
+
     init {
         scope.launch {
-            db.resetInterruptedJobsToQueued()
-            reloadAll()
+            try {
+                db.resetInterruptedJobsToQueued()
+                reloadAll()
+            } finally {
+                initialized.complete(Unit)
+            }
+            if (getNextQueuedJob() != null) {
+                DownloadQueueService.startQueue(context)
+            }
             loadEngineInfo()
         }
     }
@@ -98,6 +109,7 @@ class GalleryRepository(
     }
 
     suspend fun enqueueUrls(urls: List<String>): Int = withContext(Dispatchers.IO) {
+        initialized.await()
         val cleaned = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleaned.isEmpty()) return@withContext 0
 
@@ -123,7 +135,10 @@ class GalleryRepository(
             db.upsertJob(item)
             item
         }
-        _jobs.value = db.getAllJobs()
+        // Merge into in-memory StateFlow so live progress fields of any RUNNING job are preserved
+        _jobs.update { current ->
+            (newJobs.reversed() + current).sortedByDescending { it.createdAt }
+        }
         DownloadQueueService.startQueue(context)
         newJobs.size
     }
@@ -140,14 +155,15 @@ class GalleryRepository(
         transform: (DownloadJobItem) -> DownloadJobItem,
     ): DownloadJobItem? {
         var updatedItem: DownloadJobItem? = null
-        val updatedList = _jobs.value.map { item ->
-            if (item.id == jobId) {
-                transform(item).also { updatedItem = it }
-            } else {
-                item
+        _jobs.update { current ->
+            current.map { item ->
+                if (item.id == jobId) {
+                    transform(item).also { updatedItem = it }
+                } else {
+                    item
+                }
             }
         }
-        _jobs.value = updatedList
         if (persist) {
             updatedItem?.let { db.upsertJob(it) }
         }
@@ -177,58 +193,68 @@ class GalleryRepository(
             createdAt = System.currentTimeMillis(),
         )
         db.insertMedia(mediaItem)
-        _media.value = listOf(mediaItem) + _media.value.filterNot { it.filePath == mediaItem.filePath }
+        _media.update { current ->
+            listOf(mediaItem) + current.filterNot { it.filePath == mediaItem.filePath }
+        }
         return mediaItem
     }
 
-    fun pauseJob(jobId: String) {
-        val target = _jobs.value.firstOrNull { it.id == jobId } ?: return
-        if (target.status == JobStatus.RUNNING) {
-            engine.pauseJob(jobId)
-            updateJobInMemoryAndDb(jobId, persist = true) {
-                it.copy(
-                    status = JobStatus.PAUSED,
-                    bytesPerSecond = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                    logs = (it.logs + "[app] Paused by user").takeLast(200),
-                )
+    fun pauseJob(jobId: String, onUpdated: (() -> Unit)? = null) {
+        scope.launch {
+            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
+            if (target.status == JobStatus.RUNNING) {
+                engine.pauseJob(jobId)
+                updateJobInMemoryAndDb(jobId, persist = true) {
+                    it.copy(
+                        status = JobStatus.PAUSED,
+                        bytesPerSecond = 0L,
+                        updatedAt = System.currentTimeMillis(),
+                        logs = (it.logs + "[app] Paused by user").takeLast(200),
+                    )
+                }
+                onUpdated?.invoke()
             }
         }
     }
 
-    fun resumeJob(jobId: String) {
-        val target = _jobs.value.firstOrNull { it.id == jobId } ?: return
-        when (target.status) {
-            JobStatus.PAUSED -> {
-                val resumedInPython = engine.resumeJob(jobId)
-                updateJobInMemoryAndDb(jobId, persist = true) {
-                    it.copy(
-                        status = if (resumedInPython) JobStatus.RUNNING else JobStatus.QUEUED,
-                        updatedAt = System.currentTimeMillis(),
-                        logs = (it.logs + "[app] Resumed").takeLast(200),
-                    )
+    fun resumeJob(jobId: String, onUpdated: (() -> Unit)? = null) {
+        scope.launch {
+            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
+            when (target.status) {
+                JobStatus.PAUSED -> {
+                    val resumedInPython = engine.resumeJob(jobId)
+                    updateJobInMemoryAndDb(jobId, persist = true) {
+                        it.copy(
+                            status = if (resumedInPython) JobStatus.RUNNING else JobStatus.QUEUED,
+                            updatedAt = System.currentTimeMillis(),
+                            logs = (it.logs + "[app] Resumed").takeLast(200),
+                        )
+                    }
+                    onUpdated?.invoke()
+                    if (!resumedInPython) {
+                        DownloadQueueService.startQueue(context)
+                    }
                 }
-                if (!resumedInPython) {
-                    DownloadQueueService.startQueue(context)
-                }
+                JobStatus.FAILED, JobStatus.CANCELLED -> retryJob(jobId)
+                else -> Unit
             }
-            JobStatus.FAILED, JobStatus.CANCELLED -> retryJob(jobId)
-            else -> Unit
         }
     }
 
     fun cancelJob(jobId: String) {
-        val target = _jobs.value.firstOrNull { it.id == jobId } ?: return
-        if (target.status == JobStatus.RUNNING || target.status == JobStatus.PAUSED) {
-            engine.cancelJob(jobId)
-        }
-        updateJobInMemoryAndDb(jobId, persist = true) {
-            it.copy(
-                status = JobStatus.CANCELLED,
-                bytesPerSecond = 0L,
-                updatedAt = System.currentTimeMillis(),
-                logs = (it.logs + "[app] Cancelled by user").takeLast(200),
-            )
+        scope.launch {
+            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
+            if (target.status == JobStatus.RUNNING || target.status == JobStatus.PAUSED) {
+                engine.cancelJob(jobId)
+            }
+            updateJobInMemoryAndDb(jobId, persist = true) {
+                it.copy(
+                    status = JobStatus.CANCELLED,
+                    bytesPerSecond = 0L,
+                    updatedAt = System.currentTimeMillis(),
+                    logs = (it.logs + "[app] Cancelled by user").takeLast(200),
+                )
+            }
         }
     }
 
@@ -237,6 +263,10 @@ class GalleryRepository(
             updateJobInMemoryAndDb(jobId, persist = true) {
                 it.copy(
                     status = JobStatus.QUEUED,
+                    downloadedCount = 0,
+                    skippedCount = 0,
+                    failedCount = 0,
+                    currentFile = "",
                     errorMessage = "",
                     bytesDownloaded = 0L,
                     bytesTotal = -1L,
@@ -245,7 +275,13 @@ class GalleryRepository(
                     logs = (it.logs + "[app] Re-queued for retry").takeLast(200),
                 )
             }
-            DownloadQueueService.startQueue(context)
+            if (!DownloadQueueService.startQueue(context)) {
+                updateJobInMemoryAndDb(jobId, persist = true) {
+                    it.copy(
+                        logs = (it.logs + "[warn] Background service start restricted by OS — keep app open or retry").takeLast(200),
+                    )
+                }
+            }
         }
     }
 
@@ -256,14 +292,23 @@ class GalleryRepository(
                 engine.cancelJob(jobId)
             }
             db.deleteJob(jobId)
-            _jobs.value = _jobs.value.filterNot { it.id == jobId }
+            if (!db.hasMediaForJob(jobId)) {
+                runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+            }
+            _jobs.update { current -> current.filterNot { it.id == jobId } }
         }
     }
 
     fun clearFinishedJobs() {
         scope.launch {
+            val finishedIds = _jobs.value.filter { it.status.isTerminal }.map { it.id }
             db.clearFinishedJobs()
-            _jobs.value = _jobs.value.filter { it.status.isActive }
+            finishedIds.forEach { jobId ->
+                if (!db.hasMediaForJob(jobId)) {
+                    runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+                }
+            }
+            _jobs.update { current -> current.filter { it.status.isActive } }
         }
     }
 
@@ -275,7 +320,7 @@ class GalleryRepository(
                 runCatching { File(item.filePath).delete() }
             }
             db.deleteMedia(item.id)
-            _media.value = _media.value.filterNot { it.id == item.id }
+            _media.update { current -> current.filterNot { it.id == item.id } }
         }
     }
 

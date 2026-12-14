@@ -27,6 +27,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class DownloadQueueService : Service() {
@@ -34,6 +36,8 @@ class DownloadQueueService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var workerJob: Job? = null
     private val currentJobId = AtomicReference<String?>(null)
+    private val timedOutBySystem = AtomicBoolean(false)
+    private val lastStartId = AtomicInteger(-1)
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val repo get() = (application as GalleryDlApplication).container.repository
@@ -44,24 +48,19 @@ class DownloadQueueService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Always satisfy Android 8+/12+/Samsung One UI startForeground contract immediately
-        if (workerJob?.isActive != true && intent?.action == ACTION_START_QUEUE) {
-            ensureForeground()
-        }
+        lastStartId.set(startId)
 
         when (intent?.action) {
             ACTION_PAUSE -> {
                 val id = intent.getStringExtra(EXTRA_JOB_ID) ?: currentJobId.get()
                 if (id != null) {
-                    repo.pauseJob(id)
-                    refreshNotificationForJob(id)
+                    repo.pauseJob(id) { refreshNotificationForJob(id) }
                 }
             }
             ACTION_RESUME -> {
                 val id = intent.getStringExtra(EXTRA_JOB_ID) ?: currentJobId.get()
                 if (id != null) {
-                    repo.resumeJob(id)
-                    refreshNotificationForJob(id)
+                    repo.resumeJob(id) { refreshNotificationForJob(id) }
                 }
             }
             ACTION_CANCEL -> {
@@ -80,12 +79,21 @@ class DownloadQueueService : Service() {
 
     /**
      * Required on Android 15+ (API 35+, Pixel & Samsung One UI 7+) for dataSync foreground
-     * services: cleanly stop before the OS throws RemoteServiceException at the timeout boundary.
+     * services: cancel Python immediately so _config_lock is released, re-queue the job, and stop.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "Foreground service reached OS dataSync timeout; stopping gracefully")
+        Log.w(TAG, "Foreground service reached OS dataSync timeout; cancelling worker and stopping gracefully")
+        timedOutBySystem.set(true)
         currentJobId.get()?.let { id ->
-            repo.pauseJob(id)
+            repo.engine.cancelJob(id)
+            repo.updateJobInMemoryAndDb(id, persist = true) {
+                it.copy(
+                    status = JobStatus.QUEUED,
+                    bytesPerSecond = 0L,
+                    updatedAt = System.currentTimeMillis(),
+                    logs = (it.logs + "[app] Paused by Android background time limit — tap Retry/Resume to continue").takeLast(200),
+                )
+            }
         }
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -137,6 +145,7 @@ class DownloadQueueService : Service() {
         }
     }
 
+    @Synchronized
     private fun startQueueProcessorIfNeeded() {
         if (workerJob?.isActive == true) return
         workerJob = serviceScope.launch {
@@ -145,7 +154,18 @@ class DownloadQueueService : Service() {
 
             try {
                 while (true) {
-                    val nextJob = repo.getNextQueuedJob() ?: break
+                    val nextJob = repo.getNextQueuedJob()
+                    if (nextJob == null) {
+                        val idToStop = lastStartId.get()
+                        // Double-check queue before stopping so no newly arrived job is ever orphaned
+                        if (repo.getNextQueuedJob() != null) continue
+                        if (completedJobsInRun > 0) {
+                            postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
+                        }
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        if (idToStop >= 0) stopSelf(idToStop) else stopSelf()
+                        break
+                    }
                     currentJobId.set(nextJob.id)
                     acquireWakeLock()
                     val downloaded = try {
@@ -157,14 +177,8 @@ class DownloadQueueService : Service() {
                     completedJobsInRun++
                     currentJobId.set(null)
                 }
-
-                if (completedJobsInRun > 0) {
-                    postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
-                }
             } finally {
                 releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
         }
     }
@@ -290,8 +304,15 @@ class DownloadQueueService : Service() {
             listener = listener,
         )
 
-        val finalLog = when (result.status) {
+        val timedOut = timedOutBySystem.getAndSet(false)
+        val finalStatus = if (timedOut && result.status == JobStatus.CANCELLED) {
+            JobStatus.QUEUED
+        } else {
+            result.status
+        }
+        val finalLog = when (finalStatus) {
             JobStatus.COMPLETED -> "[done] Downloaded ${result.downloaded}, skipped ${result.skipped}"
+            JobStatus.QUEUED -> "[app] Re-queued after Android background service timeout"
             JobStatus.CANCELLED -> "[cancelled] Stopped after ${result.downloaded} file(s)"
             else -> "[error] ${result.error.ifBlank { "Download failed" }}"
         }
@@ -299,7 +320,7 @@ class DownloadQueueService : Service() {
         repo.updateJobInMemoryAndDb(jobId, persist = true) {
             it.copy(
                 category = result.category.ifBlank { it.category },
-                status = result.status,
+                status = finalStatus,
                 downloadedCount = maxOf(it.downloadedCount, result.downloaded),
                 skippedCount = maxOf(it.skippedCount, result.skipped),
                 failedCount = result.failed,
@@ -431,6 +452,9 @@ class DownloadQueueService : Service() {
     }
 
     override fun onDestroy() {
+        currentJobId.get()?.let { id ->
+            repo.engine.cancelJob(id)
+        }
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
@@ -447,12 +471,13 @@ class DownloadQueueService : Service() {
         private const val NOTIFICATION_ID_PROGRESS = 1001
         private const val NOTIFICATION_ID_SUMMARY = 1002
 
-        fun startQueue(context: Context) {
+        fun startQueue(context: Context): Boolean {
             val intent = Intent(context, DownloadQueueService::class.java).apply {
                 action = ACTION_START_QUEUE
             }
-            try {
+            return try {
                 ContextCompat.startForegroundService(context, intent)
+                true
             } catch (e: Exception) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     e is ForegroundServiceStartNotAllowedException
@@ -461,6 +486,7 @@ class DownloadQueueService : Service() {
                 } else {
                     Log.e(TAG, "Could not start DownloadQueueService", e)
                 }
+                false
             }
         }
     }
