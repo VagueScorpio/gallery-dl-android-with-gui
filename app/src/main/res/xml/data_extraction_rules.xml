@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
-    <!-- Strict allowlist: only non-sensitive settings are transferred/backed up; databases, cookies/, downloads/, and archive are excluded -->
+    <!-- Strict allowlist: only non-sensitive UI toggles are transferred/backed up; gallery_dl_config_private.xml (raw gallery-dl.conf), databases, cookies/, downloads/, and archive are excluded -->
     <cloud-backup>
         <include domain="sharedpref" path="gallery_dl_settings.xml" />
     </cloud-backup>

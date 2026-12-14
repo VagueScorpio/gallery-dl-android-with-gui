@@ -150,18 +150,26 @@ class GalleryDlViewModel(
 
     fun importBatchFile(context: Context, uri: Uri) {
         viewModelScope.launch {
-            val text = withContext(Dispatchers.IO) {
+            val readResult = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                }.getOrNull()
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        Formatters.readBoundedText(stream, Formatters.MAX_BATCH_FILE_BYTES)
+                    }
+                }
             }
+            val err = readResult.exceptionOrNull()
+            if (err != null) {
+                emitMessage(err.message ?: "Could not read URLs from selected file")
+                return@launch
+            }
+            val text = readResult.getOrNull()
             if (text.isNullOrBlank()) {
                 emitMessage("Could not read URLs from selected file")
                 return@launch
             }
             val urls = Formatters.extractUrlsFromText(text)
             if (urls.isEmpty()) {
-                emitMessage("No URLs found in the imported file")
+                emitMessage("No valid http:// or https:// URLs found in the imported file")
                 return@launch
             }
             _batchInput.value = urls.joinToString("\n")
@@ -175,7 +183,7 @@ class GalleryDlViewModel(
             emitMessage("No downloadable URL found in shared text")
             return
         }
-        if (settings.value.autoEnqueueSharedUrls) {
+        if (settings.value.autoEnqueueSharedUrls && urls.size <= MAX_AUTO_ENQUEUE_SHARED_URLS) {
             viewModelScope.launch {
                 val count = repository.enqueueUrls(urls)
                 emitMessage("Auto-queued $count shared URL${if (count == 1) "" else "s"}")
@@ -187,6 +195,9 @@ class GalleryDlViewModel(
                 onUrlInputChange(urls.first())
             } else {
                 _batchInput.value = urls.joinToString("\n")
+            }
+            if (settings.value.autoEnqueueSharedUrls && urls.size > MAX_AUTO_ENQUEUE_SHARED_URLS) {
+                emitMessage("Shared ${urls.size} URLs — confirm Download Now to enqueue large batch")
             }
             _selectedTab.value = AppTab.DOWNLOAD
         }
@@ -238,12 +249,24 @@ class GalleryDlViewModel(
     // ---- Credentials ----
 
     fun saveCredential(site: String, username: String, password: String) {
-        if (site.isBlank()) {
+        val normalized = site.trim().lowercase()
+        if (normalized.isEmpty()) {
             emitMessage("Enter a site name (e.g. pixiv, deviantart, danbooru)")
             return
         }
-        repository.saveCredential(site, username, password)
-        emitMessage("Saved login for ${site.trim().lowercase()}")
+        if (!Formatters.isValidCredentialSiteName(normalized)) {
+            emitMessage("Invalid or reserved site extractor name '$normalized'")
+            return
+        }
+        viewModelScope.launch {
+            repository.saveCredential(normalized, username, password)
+                .onSuccess {
+                    emitMessage("Saved login for $normalized")
+                }
+                .onFailure { err ->
+                    emitMessage("Failed to save login securely: ${err.message ?: "Keystore error"}")
+                }
+        }
     }
 
     fun deleteCredential(site: String) {
@@ -372,5 +395,9 @@ class GalleryDlViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return GalleryDlViewModel(repository) as T
         }
+    }
+
+    companion object {
+        private const val MAX_AUTO_ENQUEUE_SHARED_URLS = 25
     }
 }

@@ -9,11 +9,14 @@ import com.gallerydl.android.model.JobStatus
 import com.gallerydl.android.model.ProbeResult
 import com.gallerydl.android.model.SiteCredential
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -58,24 +61,42 @@ class GalleryDlEngine {
         url: String,
         configJson: String?,
         cookiesPath: String?,
-        credentials: List<SiteCredential>,
     ): ProbeResult {
         val raw = bridge().callAttr(
             "probe_url",
             url,
             configJson,
             cookiesPath,
-            encodeCredentials(credentials),
+            null,
         ).toString()
         val obj = parseJsonObject(raw)
-        return ProbeResult(
-            supported = obj["supported"]?.jsonPrimitive?.booleanOrNull ?: false,
-            category = obj["category"]?.jsonPrimitive?.content ?: "",
-            subcategory = obj["subcategory"]?.jsonPrimitive?.content ?: "",
-            extractor = obj["extractor"]?.jsonPrimitive?.content ?: "",
-            error = obj["error"]?.jsonPrimitive?.content ?: "",
-        )
+        return parseProbeObject(obj)
     }
+
+    fun probeUrls(
+        urls: List<String>,
+        configJson: String?,
+    ): Map<String, ProbeResult> {
+        if (urls.isEmpty()) return emptyMap()
+        val urlsJson = JsonArray(urls.map { JsonPrimitive(it) }).toString()
+        val raw = bridge().callAttr("probe_urls", urlsJson, configJson).toString()
+        val obj = parseJsonObject(raw)
+        val out = LinkedHashMap<String, ProbeResult>(obj.size)
+        for ((url, elem) in obj) {
+            runCatching { elem.jsonObject }.getOrNull()?.let { entry ->
+                out[url] = parseProbeObject(entry)
+            }
+        }
+        return out
+    }
+
+    private fun parseProbeObject(obj: JsonObject): ProbeResult = ProbeResult(
+        supported = obj["supported"]?.jsonPrimitive?.booleanOrNull ?: false,
+        category = obj["category"]?.jsonPrimitive?.content ?: "",
+        subcategory = obj["subcategory"]?.jsonPrimitive?.content ?: "",
+        extractor = obj["extractor"]?.jsonPrimitive?.content ?: "",
+        error = obj["error"]?.jsonPrimitive?.content ?: "",
+    )
 
     fun validateConfigJson(rawJson: String): ConfigValidationResult {
         val raw = bridge().callAttr("validate_config_json", rawJson).toString()

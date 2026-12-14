@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Strict allowlist: only non-sensitive settings are backed up; databases, cookies/, downloads/, and archive are excluded -->
+    <!-- Strict allowlist: only non-sensitive UI toggles are backed up; gallery_dl_config_private.xml (raw gallery-dl.conf), databases, cookies/, downloads/, and archive are excluded -->
     <include domain="sharedpref" path="gallery_dl_settings.xml" />
 </full-backup-content>

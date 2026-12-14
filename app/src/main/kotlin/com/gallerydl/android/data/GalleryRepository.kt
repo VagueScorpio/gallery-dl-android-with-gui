@@ -14,6 +14,7 @@ import com.gallerydl.android.model.ProbeResult
 import com.gallerydl.android.model.SiteCredential
 import com.gallerydl.android.service.DownloadQueueService
 import com.gallerydl.android.storage.MediaStoreExporter
+import com.gallerydl.android.util.FileTooLargeException
 import com.gallerydl.android.util.Formatters
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -36,6 +39,7 @@ class GalleryRepository(
     val exporter: MediaStoreExporter,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobControlMutex = Mutex()
 
     private val _jobs = MutableStateFlow<List<DownloadJobItem>>(emptyList())
     val jobs: StateFlow<List<DownloadJobItem>> = _jobs.asStateFlow()
@@ -86,6 +90,14 @@ class GalleryRepository(
             }
     }
 
+    private fun isPathInsideStaging(file: File): Boolean {
+        return runCatching {
+            val rootCanonical = settingsStore.stagingRootDir.canonicalPath
+            val fileCanonical = file.canonicalPath
+            fileCanonical.startsWith(rootCanonical + File.separator)
+        }.getOrDefault(false)
+    }
+
     fun activeCookiesPath(): String? {
         return _cookieProfiles.value.firstOrNull { it.isActive }?.filePath?.takeIf { File(it).isFile }
     }
@@ -96,7 +108,6 @@ class GalleryRepository(
                 url = url,
                 configJson = settings.value.rawConfigJson,
                 cookiesPath = activeCookiesPath(),
-                credentials = _credentials.value,
             )
         }.getOrElse {
             ProbeResult(supported = false, error = it.message ?: "Probe failed")
@@ -110,20 +121,17 @@ class GalleryRepository(
 
     suspend fun enqueueUrls(urls: List<String>): Int = withContext(Dispatchers.IO) {
         initialized.await()
-        val cleaned = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val cleaned = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(Formatters.MAX_EXTRACTED_URLS)
         if (cleaned.isEmpty()) return@withContext 0
+
+        val probes = runCatching {
+            engine.probeUrls(cleaned, settings.value.rawConfigJson)
+        }.getOrDefault(emptyMap())
 
         val now = System.currentTimeMillis()
         val newJobs = cleaned.mapIndexed { idx, url ->
-            val probe = runCatching {
-                engine.probeUrl(
-                    url = url,
-                    configJson = settings.value.rawConfigJson,
-                    cookiesPath = activeCookiesPath(),
-                    credentials = _credentials.value,
-                )
-            }.getOrNull()
-            val item = DownloadJobItem(
+            val probe = probes[url]
+            DownloadJobItem(
                 id = UUID.randomUUID().toString(),
                 url = url,
                 category = probe?.category ?: "",
@@ -132,9 +140,8 @@ class GalleryRepository(
                 createdAt = now + idx,
                 updatedAt = now + idx,
             )
-            db.upsertJob(item)
-            item
         }
+        db.upsertJobs(newJobs)
         // Merge into in-memory StateFlow so live progress fields of any RUNNING job are preserved
         _jobs.update { current ->
             (newJobs.reversed() + current).sortedByDescending { it.createdAt }
@@ -171,8 +178,10 @@ class GalleryRepository(
     }
 
     fun recordDownloadedFile(job: DownloadJobItem, filePath: String, category: String): DownloadedMediaItem? {
+        // Ignore late callbacks if the job was deleted while finishing
+        if (_jobs.value.none { it.id == job.id }) return null
         val file = File(filePath)
-        if (!file.exists() || !file.isFile) return null
+        if (!file.exists() || !file.isFile || !isPathInsideStaging(file)) return null
         val mimeType = exporter.detectMimeType(file)
         val resolvedCategory = category.ifBlank { job.category.ifBlank { "general" } }
         val publicUri = if (settings.value.exportToPublicGallery) {
@@ -199,87 +208,108 @@ class GalleryRepository(
         return mediaItem
     }
 
+    fun cleanupStagingIfJobDeleted(jobId: String) {
+        if (_jobs.value.none { it.id == jobId } && !db.hasMediaForJob(jobId)) {
+            runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+        }
+    }
+
     fun pauseJob(jobId: String, onUpdated: (() -> Unit)? = null) {
         scope.launch {
-            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
-            if (target.status == JobStatus.RUNNING) {
-                engine.pauseJob(jobId)
-                updateJobInMemoryAndDb(jobId, persist = true) {
-                    it.copy(
-                        status = JobStatus.PAUSED,
-                        bytesPerSecond = 0L,
-                        updatedAt = System.currentTimeMillis(),
-                        logs = (it.logs + "[app] Paused by user").takeLast(200),
-                    )
+            jobControlMutex.withLock {
+                val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@withLock
+                if (target.status == JobStatus.RUNNING) {
+                    engine.pauseJob(jobId)
+                    updateJobInMemoryAndDb(jobId, persist = true) {
+                        it.copy(
+                            status = JobStatus.PAUSED,
+                            bytesPerSecond = 0L,
+                            updatedAt = System.currentTimeMillis(),
+                            logs = (it.logs + "[app] Paused by user").takeLast(200),
+                        )
+                    }
+                    onUpdated?.invoke()
                 }
-                onUpdated?.invoke()
             }
         }
     }
 
     fun resumeJob(jobId: String, onUpdated: (() -> Unit)? = null) {
         scope.launch {
-            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
-            when (target.status) {
-                JobStatus.PAUSED -> {
-                    val resumedInPython = engine.resumeJob(jobId)
-                    updateJobInMemoryAndDb(jobId, persist = true) {
-                        it.copy(
-                            status = if (resumedInPython) JobStatus.RUNNING else JobStatus.QUEUED,
-                            updatedAt = System.currentTimeMillis(),
-                            logs = (it.logs + "[app] Resumed").takeLast(200),
-                        )
+            var shouldRetry = false
+            jobControlMutex.withLock {
+                val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@withLock
+                when (target.status) {
+                    JobStatus.PAUSED -> {
+                        val resumedInPython = engine.resumeJob(jobId)
+                        updateJobInMemoryAndDb(jobId, persist = true) {
+                            it.copy(
+                                status = if (resumedInPython) JobStatus.RUNNING else JobStatus.QUEUED,
+                                updatedAt = System.currentTimeMillis(),
+                                logs = (it.logs + "[app] Resumed").takeLast(200),
+                            )
+                        }
+                        onUpdated?.invoke()
+                        if (!resumedInPython) {
+                            DownloadQueueService.startQueue(context)
+                        }
                     }
-                    onUpdated?.invoke()
-                    if (!resumedInPython) {
-                        DownloadQueueService.startQueue(context)
-                    }
+                    JobStatus.FAILED, JobStatus.CANCELLED -> shouldRetry = true
+                    else -> Unit
                 }
-                JobStatus.FAILED, JobStatus.CANCELLED -> retryJob(jobId)
-                else -> Unit
+            }
+            if (shouldRetry) {
+                retryJob(jobId)
             }
         }
     }
 
     fun cancelJob(jobId: String) {
         scope.launch {
-            val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@launch
-            if (target.status == JobStatus.RUNNING || target.status == JobStatus.PAUSED) {
-                engine.cancelJob(jobId)
-            }
-            updateJobInMemoryAndDb(jobId, persist = true) {
-                it.copy(
-                    status = JobStatus.CANCELLED,
-                    bytesPerSecond = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                    logs = (it.logs + "[app] Cancelled by user").takeLast(200),
-                )
+            jobControlMutex.withLock {
+                val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@withLock
+                if (!target.status.isActive) return@withLock
+                if (target.status == JobStatus.RUNNING || target.status == JobStatus.PAUSED) {
+                    engine.cancelJob(jobId)
+                }
+                updateJobInMemoryAndDb(jobId, persist = true) {
+                    it.copy(
+                        status = JobStatus.CANCELLED,
+                        bytesPerSecond = 0L,
+                        updatedAt = System.currentTimeMillis(),
+                        logs = (it.logs + "[app] Cancelled by user").takeLast(200),
+                    )
+                }
             }
         }
     }
 
     fun retryJob(jobId: String) {
         scope.launch {
-            updateJobInMemoryAndDb(jobId, persist = true) {
-                it.copy(
-                    status = JobStatus.QUEUED,
-                    downloadedCount = 0,
-                    skippedCount = 0,
-                    failedCount = 0,
-                    currentFile = "",
-                    errorMessage = "",
-                    bytesDownloaded = 0L,
-                    bytesTotal = -1L,
-                    bytesPerSecond = 0L,
-                    updatedAt = System.currentTimeMillis(),
-                    logs = (it.logs + "[app] Re-queued for retry").takeLast(200),
-                )
-            }
-            if (!DownloadQueueService.startQueue(context)) {
+            jobControlMutex.withLock {
+                val target = _jobs.value.firstOrNull { it.id == jobId } ?: return@withLock
+                if (!target.status.isTerminal) return@withLock
                 updateJobInMemoryAndDb(jobId, persist = true) {
                     it.copy(
-                        logs = (it.logs + "[warn] Background service start restricted by OS — keep app open or retry").takeLast(200),
+                        status = JobStatus.QUEUED,
+                        downloadedCount = 0,
+                        skippedCount = 0,
+                        failedCount = 0,
+                        currentFile = "",
+                        errorMessage = "",
+                        bytesDownloaded = 0L,
+                        bytesTotal = -1L,
+                        bytesPerSecond = 0L,
+                        updatedAt = System.currentTimeMillis(),
+                        logs = (it.logs + "[app] Re-queued for retry").takeLast(200),
                     )
+                }
+                if (!DownloadQueueService.startQueue(context)) {
+                    updateJobInMemoryAndDb(jobId, persist = true) {
+                        it.copy(
+                            logs = (it.logs + "[warn] Background service start restricted by OS — keep app open or retry").takeLast(200),
+                        )
+                    }
                 }
             }
         }
@@ -287,28 +317,34 @@ class GalleryRepository(
 
     fun deleteJob(jobId: String) {
         scope.launch {
-            val target = _jobs.value.firstOrNull { it.id == jobId }
-            if (target?.status == JobStatus.RUNNING || target?.status == JobStatus.PAUSED) {
-                engine.cancelJob(jobId)
+            jobControlMutex.withLock {
+                val target = _jobs.value.firstOrNull { it.id == jobId }
+                val wasActiveInPython = target?.status == JobStatus.RUNNING || target?.status == JobStatus.PAUSED
+                if (wasActiveInPython) {
+                    engine.cancelJob(jobId)
+                }
+                db.deleteJob(jobId)
+                _jobs.update { current -> current.filterNot { it.id == jobId } }
+                // Defer staging cleanup for active jobs until executeSingleJob finishes in finally
+                if (!wasActiveInPython && !db.hasMediaForJob(jobId)) {
+                    runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+                }
             }
-            db.deleteJob(jobId)
-            if (!db.hasMediaForJob(jobId)) {
-                runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
-            }
-            _jobs.update { current -> current.filterNot { it.id == jobId } }
         }
     }
 
     fun clearFinishedJobs() {
         scope.launch {
-            val finishedIds = _jobs.value.filter { it.status.isTerminal }.map { it.id }
-            db.clearFinishedJobs()
-            finishedIds.forEach { jobId ->
-                if (!db.hasMediaForJob(jobId)) {
-                    runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+            jobControlMutex.withLock {
+                val finishedIds = _jobs.value.filter { it.status.isTerminal }.map { it.id }
+                db.clearFinishedJobs()
+                finishedIds.forEach { jobId ->
+                    if (!db.hasMediaForJob(jobId)) {
+                        runCatching { File(settingsStore.stagingRootDir, jobId).deleteRecursively() }
+                    }
                 }
+                _jobs.update { current -> current.filter { it.status.isActive } }
             }
-            _jobs.update { current -> current.filter { it.status.isActive } }
         }
     }
 
@@ -317,7 +353,10 @@ class GalleryRepository(
     fun deleteMedia(item: DownloadedMediaItem, deleteLocalFile: Boolean = true) {
         scope.launch {
             if (deleteLocalFile) {
-                runCatching { File(item.filePath).delete() }
+                val file = File(item.filePath)
+                if (isPathInsideStaging(file)) {
+                    runCatching { file.delete() }
+                }
             }
             db.deleteMedia(item.id)
             _media.update { current -> current.filterNot { it.id == item.id } }
@@ -326,14 +365,19 @@ class GalleryRepository(
 
     // ---- Credentials ----
 
-    fun saveCredential(site: String, username: String, password: String) {
-        val normalized = site.trim().lowercase()
-        if (normalized.isEmpty()) return
-        scope.launch {
-            db.upsertCredential(SiteCredential(normalized, username.trim(), password))
-            _credentials.value = db.getAllCredentials()
+    suspend fun saveCredential(site: String, username: String, password: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val normalized = site.trim().lowercase()
+            if (!Formatters.isValidCredentialSiteName(normalized)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Invalid or reserved site name '$site'")
+                )
+            }
+            runCatching {
+                db.upsertCredential(SiteCredential(normalized, username.trim(), password))
+                _credentials.value = db.getAllCredentials()
+            }
         }
-    }
 
     fun deleteCredential(site: String) {
         scope.launch {
@@ -346,6 +390,11 @@ class GalleryRepository(
 
     suspend fun importCookieText(name: String, rawText: String, activate: Boolean = true): CookieProfile =
         withContext(Dispatchers.IO) {
+            if (rawText.toByteArray(Charsets.UTF_8).size > Formatters.MAX_COOKIE_FILE_BYTES) {
+                throw FileTooLargeException(
+                    "Cookies content exceeds maximum size (${Formatters.formatBytes(Formatters.MAX_COOKIE_FILE_BYTES.toLong())})"
+                )
+            }
             val id = UUID.randomUUID().toString()
             val safeName = name.trim().ifBlank { "cookies_${System.currentTimeMillis()}.txt" }
             val destFile = File(settingsStore.cookiesDir, "${id}.txt")
@@ -367,8 +416,9 @@ class GalleryRepository(
 
     suspend fun importCookieFromUri(uri: Uri, displayName: String): CookieProfile? =
         withContext(Dispatchers.IO) {
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                ?: return@withContext null
+            val text = context.contentResolver.openInputStream(uri)?.use { stream ->
+                Formatters.readBoundedText(stream, Formatters.MAX_COOKIE_FILE_BYTES)
+            } ?: return@withContext null
             importCookieText(displayName, text, activate = true)
         }
 

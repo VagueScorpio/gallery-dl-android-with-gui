@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicReference
 class DownloadQueueService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val queueLock = Any()
+    private val wakeLockGuard = Any()
     private var workerJob: Job? = null
     private val currentJobId = AtomicReference<String?>(null)
     private val timedOutBySystem = AtomicBoolean(false)
@@ -124,61 +126,75 @@ class DownloadQueueService : Service() {
     }
 
     private fun acquireWakeLock() {
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (wakeLock == null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GalleryDL::DownloadQueue")
-                    .apply { setReferenceCounted(false) }
-            }
-            if (wakeLock?.isHeld != true) {
-                // Safe 30-minute rolling timeout per job so WakeLock can never leak indefinitely
+        synchronized(wakeLockGuard) {
+            runCatching {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (wakeLock == null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GalleryDL::DownloadQueue")
+                        .apply { setReferenceCounted(false) }
+                }
+                // Safe 30-minute rolling timeout refreshed per file so WakeLock never expires mid-gallery or leaks
                 wakeLock?.acquire(30L * 60L * 1000L)
             }
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
+        synchronized(wakeLockGuard) {
+            runCatching {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
             }
         }
     }
 
-    @Synchronized
     private fun startQueueProcessorIfNeeded() {
-        if (workerJob?.isActive == true) return
-        workerJob = serviceScope.launch {
-            var completedJobsInRun = 0
-            var totalDownloadedFiles = 0
+        synchronized(queueLock) {
+            if (workerJob?.isActive == true) return
+            workerJob = serviceScope.launch {
+                var completedJobsInRun = 0
+                var totalDownloadedFiles = 0
 
-            try {
-                while (true) {
-                    val nextJob = repo.getNextQueuedJob()
-                    if (nextJob == null) {
-                        val idToStop = lastStartId.get()
-                        // Double-check queue before stopping so no newly arrived job is ever orphaned
-                        if (repo.getNextQueuedJob() != null) continue
-                        if (completedJobsInRun > 0) {
-                            postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
+                try {
+                    while (true) {
+                        val nextJob = repo.getNextQueuedJob()
+                        if (nextJob == null) {
+                            val shouldStop = synchronized(queueLock) {
+                                val idToStop = lastStartId.get()
+                                if (repo.getNextQueuedJob() != null) {
+                                    false
+                                } else {
+                                    workerJob = null
+                                    if (completedJobsInRun > 0) {
+                                        postSummaryNotification(completedJobsInRun, totalDownloadedFiles)
+                                    }
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    if (idToStop >= 0) stopSelf(idToStop) else stopSelf()
+                                    true
+                                }
+                            }
+                            if (shouldStop) break else continue
                         }
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        if (idToStop >= 0) stopSelf(idToStop) else stopSelf()
-                        break
+                        currentJobId.set(nextJob.id)
+                        acquireWakeLock()
+                        val downloaded = try {
+                            executeSingleJob(nextJob)
+                        } finally {
+                            releaseWakeLock()
+                        }
+                        totalDownloadedFiles += downloaded
+                        completedJobsInRun++
+                        currentJobId.set(null)
                     }
-                    currentJobId.set(nextJob.id)
-                    acquireWakeLock()
-                    val downloaded = try {
-                        executeSingleJob(nextJob)
-                    } finally {
-                        releaseWakeLock()
+                } finally {
+                    synchronized(queueLock) {
+                        if (workerJob === coroutineContext[Job]) {
+                            workerJob = null
+                        }
                     }
-                    totalDownloadedFiles += downloaded
-                    completedJobsInRun++
-                    currentJobId.set(null)
+                    releaseWakeLock()
                 }
-            } finally {
-                releaseWakeLock()
             }
         }
     }
@@ -219,6 +235,7 @@ class DownloadQueueService : Service() {
             }
 
             override fun onFileStart(filePath: String) {
+                acquireWakeLock()
                 val fileName = File(filePath).name
                 runningJob = repo.updateJobInMemoryAndDb(jobId, persist = false) {
                     it.copy(
@@ -252,6 +269,7 @@ class DownloadQueueService : Service() {
             }
 
             override fun onFileSuccess(filePath: String, category: String, totalDownloaded: Int) {
+                acquireWakeLock()
                 repo.recordDownloadedFile(runningJob, filePath, category)
                 val fileName = File(filePath).name
                 runningJob = repo.updateJobInMemoryAndDb(jobId, persist = true) {
@@ -281,58 +299,67 @@ class DownloadQueueService : Service() {
             }
 
             override fun onLog(level: String, message: String) {
+                val bounded = if (message.length > MAX_LOG_ENTRY_CHARS) {
+                    message.take(MAX_LOG_ENTRY_CHARS - 16) + "... [truncated]"
+                } else {
+                    message
+                }
                 runningJob = repo.updateJobInMemoryAndDb(jobId, persist = false) {
                     it.copy(
-                        logs = (it.logs + "[$level] $message").takeLast(200),
+                        logs = (it.logs + "[$level] $bounded").takeLast(200),
                         updatedAt = System.currentTimeMillis(),
                     )
                 } ?: runningJob
             }
         }
 
-        val result = repo.engine.runDownloadJob(
-            jobId = jobId,
-            url = initialJob.url,
-            stagingDir = stagingDir.absolutePath,
-            archivePath = archivePath,
-            configJson = settings.rawConfigJson,
-            cookiesPath = repo.activeCookiesPath(),
-            credentials = repo.credentials.value,
-            rateLimit = settings.rateLimit.ifBlank { null },
-            retries = settings.retries,
-            userAgent = settings.userAgent.ifBlank { null },
-            listener = listener,
-        )
-
-        val timedOut = timedOutBySystem.getAndSet(false)
-        val finalStatus = if (timedOut && result.status == JobStatus.CANCELLED) {
-            JobStatus.QUEUED
-        } else {
-            result.status
-        }
-        val finalLog = when (finalStatus) {
-            JobStatus.COMPLETED -> "[done] Downloaded ${result.downloaded}, skipped ${result.skipped}"
-            JobStatus.QUEUED -> "[app] Re-queued after Android background service timeout"
-            JobStatus.CANCELLED -> "[cancelled] Stopped after ${result.downloaded} file(s)"
-            else -> "[error] ${result.error.ifBlank { "Download failed" }}"
-        }
-
-        repo.updateJobInMemoryAndDb(jobId, persist = true) {
-            it.copy(
-                category = result.category.ifBlank { it.category },
-                status = finalStatus,
-                downloadedCount = maxOf(it.downloadedCount, result.downloaded),
-                skippedCount = maxOf(it.skippedCount, result.skipped),
-                failedCount = result.failed,
-                bytesPerSecond = 0L,
-                bytesDownloaded = 0L,
-                bytesTotal = -1L,
-                errorMessage = result.error,
-                updatedAt = System.currentTimeMillis(),
-                logs = (it.logs + finalLog).takeLast(200),
+        return try {
+            val result = repo.engine.runDownloadJob(
+                jobId = jobId,
+                url = initialJob.url,
+                stagingDir = stagingDir.absolutePath,
+                archivePath = archivePath,
+                configJson = settings.rawConfigJson,
+                cookiesPath = repo.activeCookiesPath(),
+                credentials = repo.credentials.value,
+                rateLimit = settings.rateLimit.ifBlank { null },
+                retries = settings.retries,
+                userAgent = settings.userAgent.ifBlank { null },
+                listener = listener,
             )
+
+            val timedOut = timedOutBySystem.getAndSet(false)
+            val finalStatus = if (timedOut && result.status == JobStatus.CANCELLED) {
+                JobStatus.QUEUED
+            } else {
+                result.status
+            }
+            val finalLog = when (finalStatus) {
+                JobStatus.COMPLETED -> "[done] Downloaded ${result.downloaded}, skipped ${result.skipped}"
+                JobStatus.QUEUED -> "[app] Re-queued after Android background service timeout"
+                JobStatus.CANCELLED -> "[cancelled] Stopped after ${result.downloaded} file(s)"
+                else -> "[error] ${result.error.ifBlank { "Download failed" }}"
+            }
+
+            repo.updateJobInMemoryAndDb(jobId, persist = true) {
+                it.copy(
+                    category = result.category.ifBlank { it.category },
+                    status = finalStatus,
+                    downloadedCount = maxOf(it.downloadedCount, result.downloaded),
+                    skippedCount = maxOf(it.skippedCount, result.skipped),
+                    failedCount = result.failed,
+                    bytesPerSecond = 0L,
+                    bytesDownloaded = 0L,
+                    bytesTotal = -1L,
+                    errorMessage = result.error,
+                    updatedAt = System.currentTimeMillis(),
+                    logs = (it.logs + finalLog).takeLast(200),
+                )
+            }
+            result.downloaded
+        } finally {
+            repo.cleanupStagingIfJobDeleted(jobId)
         }
-        return result.downloaded
     }
 
     private fun refreshNotificationForJob(jobId: String) {
@@ -470,6 +497,7 @@ class DownloadQueueService : Service() {
 
         private const val NOTIFICATION_ID_PROGRESS = 1001
         private const val NOTIFICATION_ID_SUMMARY = 1002
+        private const val MAX_LOG_ENTRY_CHARS = 2_048
 
         fun startQueue(context: Context): Boolean {
             val intent = Intent(context, DownloadQueueService::class.java).apply {

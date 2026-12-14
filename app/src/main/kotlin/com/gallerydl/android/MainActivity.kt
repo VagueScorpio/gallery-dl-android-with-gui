@@ -49,27 +49,42 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Collects shared text/URLs across all standard and OEM Share Sheet extras
-     * (Chrome, Samsung Internet, Firefox, Reddit, X, etc.).
+     * (Chrome, Samsung Internet, Firefox, Reddit, X, etc.), bounded for safety.
      */
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
 
-        val chunks = mutableListOf<String>()
-        intent.getStringExtra(Intent.EXTRA_TEXT)?.let { chunks += it }
-        intent.getStringExtra(Intent.EXTRA_SUBJECT)?.let { chunks += it }
-        intent.getStringExtra(Intent.EXTRA_HTML_TEXT)?.let { chunks += it }
-        intent.getStringArrayListExtra(Intent.EXTRA_TEXT)?.let { chunks += it }
+        val builder = StringBuilder()
+        fun appendBounded(piece: String?) {
+            if (piece.isNullOrBlank()) return
+            val remaining = com.gallerydl.android.util.Formatters.MAX_SHARED_TEXT_CHARS - builder.length
+            if (remaining <= 0) return
+            if (builder.isNotEmpty()) builder.append('\n')
+            builder.append(piece.take(remaining))
+        }
+
+        appendBounded(intent.getStringExtra(Intent.EXTRA_TEXT))
+        appendBounded(intent.getStringExtra(Intent.EXTRA_SUBJECT))
+        appendBounded(intent.getStringExtra(Intent.EXTRA_HTML_TEXT))
+        intent.getStringArrayListExtra(Intent.EXTRA_TEXT)
+            ?.take(MAX_SHARED_CLIP_ITEMS)
+            ?.forEach { appendBounded(it) }
         intent.clipData?.let { clip ->
-            for (i in 0 until clip.itemCount) {
+            val count = minOf(clip.itemCount, MAX_SHARED_CLIP_ITEMS)
+            for (i in 0 until count) {
                 val item = clip.getItemAt(i)
-                item.text?.toString()?.let { chunks += it }
-                item.uri?.toString()?.let { chunks += it }
+                appendBounded(item.text?.toString())
+                val uri = item.uri
+                val scheme = uri?.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    appendBounded(uri.toString())
+                }
             }
         }
 
-        val combined = chunks.filter { it.isNotBlank() }.joinToString("\n")
+        val combined = builder.toString()
         if (combined.isNotBlank()) {
             viewModel.handleSharedText(combined)
             intent.removeExtra(Intent.EXTRA_TEXT)
@@ -103,5 +118,9 @@ class MainActivity : ComponentActivity() {
         if (toRequest.isNotEmpty()) {
             permissionsLauncher.launch(toRequest.toTypedArray())
         }
+    }
+
+    companion object {
+        private const val MAX_SHARED_CLIP_ITEMS = 50
     }
 }

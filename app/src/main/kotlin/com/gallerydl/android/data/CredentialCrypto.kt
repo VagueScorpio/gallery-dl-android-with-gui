@@ -10,8 +10,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+class CredentialEncryptionException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
 /**
  * Encrypts and decrypts site credential passwords at rest using an Android Keystore AES-256-GCM key.
+ * Fails closed on encryption errors so plaintext passwords are never silently written to disk.
  * Backward-compatible with any legacy plaintext values written before encryption was introduced.
  */
 object CredentialCrypto {
@@ -36,8 +39,8 @@ object CredentialCrypto {
             System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
             PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
         }.getOrElse { err ->
-            Log.e(TAG, "Keystore encryption failed; refusing to silently drop credential", err)
-            plaintext
+            Log.e(TAG, "Keystore encryption failed; failing closed to avoid plaintext storage", err)
+            throw CredentialEncryptionException("Android Keystore encryption unavailable", err)
         }
     }
 

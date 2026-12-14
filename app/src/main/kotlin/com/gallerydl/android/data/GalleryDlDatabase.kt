@@ -83,39 +83,72 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
 
     // ---- Jobs ----
 
+    private fun jobToContentValues(job: DownloadJobItem): ContentValues = ContentValues().apply {
+        put("id", job.id)
+        put("url", job.url.take(MAX_URL_CHARS))
+        put("category", job.category.take(MAX_SHORT_TEXT_CHARS))
+        put("subcategory", job.subcategory.take(MAX_SHORT_TEXT_CHARS))
+        put("status", job.status.name)
+        put("downloaded_count", job.downloadedCount)
+        put("skipped_count", job.skippedCount)
+        put("failed_count", job.failedCount)
+        put("current_file", job.currentFile.take(MAX_SHORT_TEXT_CHARS))
+        put("error_message", job.errorMessage.take(MAX_ERROR_CHARS))
+        put("logs", encodeBoundedLogs(job.logs))
+        put("created_at", job.createdAt)
+        put("updated_at", job.updatedAt)
+    }
+
     @Synchronized
     fun upsertJob(job: DownloadJobItem) {
-        val values = ContentValues().apply {
-            put("id", job.id)
-            put("url", job.url)
-            put("category", job.category)
-            put("subcategory", job.subcategory)
-            put("status", job.status.name)
-            put("downloaded_count", job.downloadedCount)
-            put("skipped_count", job.skippedCount)
-            put("failed_count", job.failedCount)
-            put("current_file", job.currentFile)
-            put("error_message", job.errorMessage)
-            val encodedLogs = JsonArray(
-                job.logs.takeLast(MAX_PERSISTED_LOGS).map { JsonPrimitive(it) }
-            ).toString()
-            put("logs", encodedLogs)
-            put("created_at", job.createdAt)
-            put("updated_at", job.updatedAt)
+        writableDatabase.insertWithOnConflict(
+            "download_jobs",
+            null,
+            jobToContentValues(job),
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    @Synchronized
+    fun upsertJobs(jobs: List<DownloadJobItem>) {
+        if (jobs.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            jobs.forEach { job ->
+                db.insertWithOnConflict(
+                    "download_jobs",
+                    null,
+                    jobToContentValues(job),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        writableDatabase.insertWithOnConflict("download_jobs", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     @Synchronized
     fun getAllJobs(): List<DownloadJobItem> {
+        return runCatching { queryAllJobs(includeLogs = true) }
+            .getOrElse {
+                // Resilient fallback if a legacy row exceeded Android's 2 MB SQLite CursorWindow
+                queryAllJobs(includeLogs = false)
+            }
+    }
+
+    private fun queryAllJobs(includeLogs: Boolean): List<DownloadJobItem> {
         val result = mutableListOf<DownloadJobItem>()
-        readableDatabase.rawQuery(
-            "SELECT * FROM download_jobs ORDER BY created_at DESC",
-            null
-        ).use { c ->
+        val sql = if (includeLogs) {
+            "SELECT id, url, category, subcategory, status, downloaded_count, skipped_count, failed_count, current_file, error_message, logs, created_at, updated_at FROM download_jobs ORDER BY created_at DESC"
+        } else {
+            "SELECT id, url, category, subcategory, status, downloaded_count, skipped_count, failed_count, current_file, error_message, '' AS logs, created_at, updated_at FROM download_jobs ORDER BY created_at DESC"
+        }
+        readableDatabase.rawQuery(sql, null).use { c ->
             while (c.moveToNext()) {
                 val logsRaw = c.getString(c.getColumnIndexOrThrow("logs"))
-                val logs = decodeLogs(logsRaw)
+                val logs = if (includeLogs) decodeLogs(logsRaw) else listOf("[app] Logs omitted due to oversized legacy row")
                 result += DownloadJobItem(
                     id = c.getString(c.getColumnIndexOrThrow("id")),
                     url = c.getString(c.getColumnIndexOrThrow("url")),
@@ -340,6 +373,30 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
         writableDatabase.delete("cookie_profiles", "id = ?", arrayOf(profileId))
     }
 
+    private fun encodeBoundedLogs(logs: List<String>): String {
+        if (logs.isEmpty()) return "[]"
+        val recent = logs.takeLast(MAX_PERSISTED_LOGS)
+        val kept = ArrayList<JsonPrimitive>(recent.size)
+        var usedBytes = 2 // "[]"
+        // Walk newest-to-oldest so the most recent log lines are always preserved within the byte budget
+        for (i in recent.indices.reversed()) {
+            val truncated = if (recent[i].length > MAX_LOG_ENTRY_CHARS) {
+                recent[i].take(MAX_LOG_ENTRY_CHARS - 16) + "... [truncated]"
+            } else {
+                recent[i]
+            }
+            val prim = JsonPrimitive(truncated)
+            val entryBytes = prim.toString().toByteArray(Charsets.UTF_8).size + 1
+            if (usedBytes + entryBytes > MAX_PERSISTED_LOGS_BYTES && kept.isNotEmpty()) {
+                break
+            }
+            kept.add(prim)
+            usedBytes += entryBytes
+        }
+        kept.reverse()
+        return JsonArray(kept).toString()
+    }
+
     private fun decodeLogs(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
         if (raw.startsWith("[")) {
@@ -357,5 +414,10 @@ class GalleryDlDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, n
         private const val DB_NAME = "gallery_dl_android.db"
         private const val DB_VERSION = 1
         private const val MAX_PERSISTED_LOGS = 200
+        private const val MAX_LOG_ENTRY_CHARS = 2_048
+        private const val MAX_PERSISTED_LOGS_BYTES = 64 * 1024 // 64 KB (well under 2 MB CursorWindow)
+        private const val MAX_URL_CHARS = 8_192
+        private const val MAX_ERROR_CHARS = 4_096
+        private const val MAX_SHORT_TEXT_CHARS = 512
     }
 }
